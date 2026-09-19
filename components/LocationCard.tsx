@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { LocationCandidate } from '@/lib/geocoding/types';
 import DigipinCard from './DigipinCard';
+import { formatDigipinDisplay } from '@/lib/digipin/digipin';
 import {
   MapPin,
   Building,
@@ -69,7 +70,7 @@ export default function LocationCard({ location }: LocationCardProps) {
     const tableData = [
       ['Place Name', location.name],
       ['Full Postal Address', location.displayName],
-      ['Official DIGIPIN', location.digipin || 'N/A'],
+      ['Official DIGIPIN', formatDigipinDisplay(location.digipin) || 'N/A'],
       ['Pincode', location.pincode || 'Not verified'],
       ['District / Locality', location.district || 'N/A'],
       ['State', location.state || 'N/A'],

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { generateDigipin, decodeDigipin, isWithinDigipinBounds } from './digipin';
+import { generateDigipin, decodeDigipin, isWithinDigipinBounds, formatDigipinDisplay } from './digipin';
 
 describe('Official DIGIPIN Algorithm', () => {
   it('validates coordinates within India boundary correctly', () => {
@@ -86,4 +86,25 @@ describe('Official DIGIPIN Algorithm', () => {
     const res = decodeDigipin('INVALID1234');
     expect(res.isValid).toBe(false);
   });
+
+  describe('DIGIPIN UI Display Presentation (XXXX-XXXX-XX)', () => {
+    it('formats official hyphenated DIGIPIN M2-CM-KL-5J-FM to M2CM-KL5J-FM', () => {
+      expect(formatDigipinDisplay('M2-CM-KL-5J-FM')).toBe('M2CM-KL5J-FM');
+    });
+
+    it('formats raw 10-character code M2CMKL5JFM to M2CM-KL5J-FM', () => {
+      expect(formatDigipinDisplay('M2CMKL5JFM')).toBe('M2CM-KL5J-FM');
+    });
+
+    it('formats MC-8T-J9-4K-LT to MC8T-J94K-LT', () => {
+      expect(formatDigipinDisplay('MC-8T-J9-4K-LT')).toBe('MC8T-J94K-LT');
+    });
+
+    it('handles null, undefined, and empty strings safely', () => {
+      expect(formatDigipinDisplay(null)).toBe('');
+      expect(formatDigipinDisplay(undefined)).toBe('');
+      expect(formatDigipinDisplay('')).toBe('');
+    });
+  });
 });
+

@@ -148,26 +148,50 @@ export class GooglePlacesProvider implements GeocodingProvider {
         }),
       });
 
-      if (!response.ok) {
-        console.warn(`Google Places (New) request failed with status: ${response.status}`);
-        return [];
+      if (response.ok) {
+        const data = await response.json();
+        const places: Record<string, unknown>[] = data.places || [];
+
+        const candidates: LocationCandidate[] = places
+          .map((item: Record<string, unknown>) => this.mapGoogleNewItemToCandidate(item, cleanQuery))
+          .filter((c: LocationCandidate) => c.country.toLowerCase().includes('india') || c.country === 'IN');
+
+        if (candidates.length > 0) {
+          candidates.sort((a: LocationCandidate, b: LocationCandidate) => b.confidenceScore - a.confidenceScore);
+          cache.set(cacheKey, { data: candidates, timestamp: Date.now() });
+          return candidates;
+        }
+      } else {
+        console.warn(`Google Places (New) request failed with status: ${response.status}, trying Geocoding API`);
       }
-
-      const data = await response.json();
-      const places: Record<string, unknown>[] = data.places || [];
-
-      const candidates: LocationCandidate[] = places
-        .map((item: Record<string, unknown>) => this.mapGoogleNewItemToCandidate(item, cleanQuery))
-        .filter((c: LocationCandidate) => c.country.toLowerCase().includes('india') || c.country === 'IN');
-
-      candidates.sort((a: LocationCandidate, b: LocationCandidate) => b.confidenceScore - a.confidenceScore);
-
-      cache.set(cacheKey, { data: candidates, timestamp: Date.now() });
-      return candidates;
     } catch (error) {
-      console.error('Google Places (New) search error:', error);
-      return [];
+      console.warn('Google Places (New) search error, attempting Geocoding API fallback:', error);
     }
+
+    // Fallback to Google Geocoding API (supported by standard Google Maps API keys)
+    try {
+      const geoUrl = `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(cleanQuery)}&components=country:IN&key=${apiKey}`;
+      const geoRes = await fetch(geoUrl, {
+        headers: { Accept: 'application/json' },
+      });
+
+      if (geoRes.ok) {
+        const geoData = await geoRes.json();
+        if (geoData.status === 'OK' && Array.isArray(geoData.results)) {
+          const candidates: LocationCandidate[] = geoData.results
+            .map((item: Record<string, unknown>) => this.mapGoogleNewItemToCandidate(item, cleanQuery))
+            .filter((c: LocationCandidate) => c.country.toLowerCase().includes('india') || c.country === 'IN');
+
+          candidates.sort((a: LocationCandidate, b: LocationCandidate) => b.confidenceScore - a.confidenceScore);
+          cache.set(cacheKey, { data: candidates, timestamp: Date.now() });
+          return candidates;
+        }
+      }
+    } catch (fallbackErr) {
+      console.error('Google Geocoding fallback error:', fallbackErr);
+    }
+
+    return [];
   }
 
   async reverse(lat: number, lon: number): Promise<LocationCandidate | null> {
@@ -205,19 +229,12 @@ export class GooglePlacesProvider implements GeocodingProvider {
     const apiKey = this.getApiKey();
     if (!apiKey) return false;
     try {
-      const res = await fetch(GOOGLE_PLACES_NEW_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Goog-Api-Key': apiKey,
-          'X-Goog-FieldMask': 'places.id',
-        },
-        body: JSON.stringify({
-          textQuery: 'Delhi',
-          regionCode: 'IN',
-        }),
-      });
-      return res.ok;
+      const res = await fetch(`https://maps.googleapis.com/maps/api/geocode/json?address=Delhi&key=${apiKey}`);
+      if (res.ok) {
+        const d = await res.json();
+        return d.status === 'OK' || d.status === 'ZERO_RESULTS';
+      }
+      return false;
     } catch {
       return false;
     }

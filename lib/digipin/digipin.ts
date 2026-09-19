@@ -191,3 +191,22 @@ export function decodeDigipin(digipinCode: string): (DigipinResult & { isValid: 
     isValid: true,
   };
 }
+
+/**
+ * Formats a DIGIPIN for UI display as XXXX-XXXX-XX (e.g. M2CM-KL5J-FM).
+ * 
+ * Rules:
+ * - Remove all existing hyphens from the DIGIPIN first.
+ * - Display the first 4 characters.
+ * - Add a hyphen.
+ * - Display the next 4 characters.
+ * - Add a hyphen.
+ * - Display the final 2 characters.
+ */
+export function formatDigipinDisplay(digipin: string | null | undefined): string {
+  if (!digipin) return '';
+  const clean = digipin.replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+  if (clean.length !== 10) return digipin;
+  return `${clean.slice(0, 4)}-${clean.slice(4, 8)}-${clean.slice(8, 10)}`;
+}
+

@@ -3,6 +3,7 @@
 import { useEffect, useState } from 'react';
 import { LocationCandidate } from '@/lib/geocoding/types';
 import { MapPin, RefreshCw, Layers } from 'lucide-react';
+import { formatDigipinDisplay } from '@/lib/digipin/digipin';
 
 interface IndiaMapProps {
   candidates: LocationCandidate[];
@@ -13,18 +14,41 @@ interface IndiaMapProps {
 const INDIA_CENTER: [number, number] = [20.5937, 78.9629];
 const DEFAULT_ZOOM = 5;
 
-type TileStyle = 'osm' | 'carto' | 'topo';
+const GOOGLE_API_KEY = process.env.NEXT_PUBLIC_GOOGLE_MAPS_API_KEY || '';
 
-const TILE_PROVIDERS: Record<TileStyle, { name: string; url: string; attribution: string }> = {
-  osm: {
-    name: 'OpenStreetMap Standard',
-    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+type TileStyle = 'google-roadmap' | 'google-hybrid' | 'google-terrain' | 'carto' | 'osm' | 'topo';
+
+const TILE_PROVIDERS: Record<TileStyle, { name: string; url: string; subdomains?: string[]; attribution: string; maxZoom?: number }> = {
+  'google-roadmap': {
+    name: 'Google Maps (Roadmap)',
+    url: `https://mt{s}.google.com/vt/lyrs=m&x={x}&y={y}&z={z}${GOOGLE_API_KEY ? `&key=${GOOGLE_API_KEY}` : ''}`,
+    subdomains: ['0', '1', '2', '3'],
+    attribution: '&copy; <a href="https://maps.google.com" target="_blank" rel="noopener noreferrer">Google Maps</a>',
+    maxZoom: 20,
+  },
+  'google-hybrid': {
+    name: 'Google Maps (Satellite / Hybrid)',
+    url: `https://mt{s}.google.com/vt/lyrs=y&x={x}&y={y}&z={z}${GOOGLE_API_KEY ? `&key=${GOOGLE_API_KEY}` : ''}`,
+    subdomains: ['0', '1', '2', '3'],
+    attribution: '&copy; <a href="https://maps.google.com" target="_blank" rel="noopener noreferrer">Google Maps</a>',
+    maxZoom: 20,
+  },
+  'google-terrain': {
+    name: 'Google Maps (Terrain)',
+    url: `https://mt{s}.google.com/vt/lyrs=p&x={x}&y={y}&z={z}${GOOGLE_API_KEY ? `&key=${GOOGLE_API_KEY}` : ''}`,
+    subdomains: ['0', '1', '2', '3'],
+    attribution: '&copy; <a href="https://maps.google.com" target="_blank" rel="noopener noreferrer">Google Maps</a>',
+    maxZoom: 20,
   },
   carto: {
     name: 'CartoDB Positron (Light)',
     url: 'https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png',
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/">CARTO</a>',
+  },
+  osm: {
+    name: 'OpenStreetMap Standard',
+    url: 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
   },
   topo: {
     name: 'OpenTopoMap',
@@ -45,7 +69,7 @@ function MapController({ useMap, onMapReady }: { useMap: () => any; onMapReady: 
 export default function IndiaMap({ candidates, selectedCandidate, onSelectCandidate }: IndiaMapProps) {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [mapInstance, setMapInstance] = useState<any>(null);
-  const [tileStyle, setTileStyle] = useState<TileStyle>('carto');
+  const [tileStyle, setTileStyle] = useState<TileStyle>('google-roadmap');
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const [ReactLeaflet, setReactLeaflet] = useState<any>(null);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -135,7 +159,10 @@ export default function IndiaMap({ candidates, selectedCandidate, onSelectCandid
             onChange={(e) => setTileStyle(e.target.value as TileStyle)}
             className="text-xs font-medium text-slate-700 bg-transparent border-none outline-none cursor-pointer pr-1 py-1"
           >
-            <option value="carto">Light Map</option>
+            <option value="google-roadmap">Google Maps (Roadmap)</option>
+            <option value="google-hybrid">Google Maps (Satellite / Hybrid)</option>
+            <option value="google-terrain">Google Maps (Terrain)</option>
+            <option value="carto">CartoDB Positron (Light)</option>
             <option value="osm">Standard OSM</option>
             <option value="topo">Topographic</option>
           </select>
@@ -158,7 +185,13 @@ export default function IndiaMap({ candidates, selectedCandidate, onSelectCandid
         className="w-full h-full"
       >
         <MapController useMap={useMap} onMapReady={setMapInstance} />
-        <TileLayer key={tileStyle} url={activeTile.url} attribution={activeTile.attribution} />
+        <TileLayer
+          key={tileStyle}
+          url={activeTile.url}
+          subdomains={activeTile.subdomains || ['a', 'b', 'c']}
+          attribution={activeTile.attribution}
+          maxZoom={activeTile.maxZoom || 19}
+        />
 
         {candidates.map((c) => {
           const isSelected = selectedCandidate?.id === c.id;
@@ -182,7 +215,7 @@ export default function IndiaMap({ candidates, selectedCandidate, onSelectCandid
                   {c.digipin && (
                     <div className="bg-slate-900 text-slate-100 rounded-md p-1.5 text-center mb-2">
                       <span className="text-[10px] text-slate-400 block uppercase font-medium">Official DIGIPIN</span>
-                      <span className="font-mono text-xs font-bold tracking-wider text-emerald-400">{c.digipin}</span>
+                      <span className="font-mono text-xs font-bold tracking-wider text-emerald-400">{formatDigipinDisplay(c.digipin)}</span>
                     </div>
                   )}
 

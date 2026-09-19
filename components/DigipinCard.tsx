@@ -2,6 +2,7 @@
 
 import { useState } from 'react';
 import { Lock, Copy, Check, Info } from 'lucide-react';
+import { formatDigipinDisplay } from '@/lib/digipin/digipin';
 
 interface DigipinCardProps {
   digipin: string | null;
@@ -58,7 +59,7 @@ export default function DigipinCard({ digipin, lat, lon }: DigipinCardProps) {
         {/* Code Display Box */}
         <div className="bg-slate-950/80 border border-slate-700/80 rounded-xl p-4 text-center my-3 shadow-inner">
           <div className="font-mono text-2xl sm:text-3xl font-extrabold tracking-widest text-emerald-400 drop-shadow-sm select-all">
-            {digipin}
+            {formatDigipinDisplay(digipin)}
           </div>
           <div className="text-[11px] text-slate-400 font-mono mt-1">
             Cell Resolution: ~3.8m × 3.8m | Lat {lat.toFixed(6)}, Lon {lon.toFixed(6)}
