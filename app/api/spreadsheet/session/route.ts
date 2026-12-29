@@ -9,14 +9,14 @@ import {
 export const runtime = 'nodejs';
 
 export async function GET(request: NextRequest) {
-  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN;
+  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN?.trim();
   const cookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
   const authenticated = verifySessionCookieValue(cookie, secret);
 
   return NextResponse.json(
     {
       authenticated,
-      exportAllowed: process.env.DIGIPIN_AUTOMATION_EXPORT_ALLOWED === 'true',
+      exportAllowed: process.env.DIGIPIN_AUTOMATION_EXPORT_ALLOWED?.trim() === 'true',
       googleConfigured: Boolean(process.env.GOOGLE_MAPS_API_KEY?.trim()),
     },
     { headers: { 'Cache-Control': 'no-store' } }
@@ -24,7 +24,7 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN;
+  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN?.trim();
   if (!secret || secret.length < 32) {
     return NextResponse.json(
       { error: 'Server automation token is not configured.' },

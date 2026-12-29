@@ -15,9 +15,9 @@ function authorized(request: NextRequest, token?: string) {
 
 export async function POST(request: NextRequest) {
   const reply = (body: unknown, status = 200) => NextResponse.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
-  if (!authorized(request, process.env.DIGIPIN_AUTOMATION_TOKEN)) return reply({ error: 'Unauthorized' }, 401);
+  if (!authorized(request, process.env.DIGIPIN_AUTOMATION_TOKEN?.trim())) return reply({ error: 'Unauthorized' }, 401);
   // Google Maps-derived persistent spreadsheet exports require a suitable licence/terms review.
-  if (process.env.DIGIPIN_AUTOMATION_EXPORT_ALLOWED !== 'true') return reply({ error: 'Persistent export not enabled; confirm data-use permissions first.' }, 403);
+  if (process.env.DIGIPIN_AUTOMATION_EXPORT_ALLOWED?.trim() !== 'true') return reply({ error: 'Persistent export not enabled; confirm data-use permissions first.' }, 403);
   const key = process.env.GOOGLE_MAPS_API_KEY?.trim();
   if (!key) return reply({ error: 'Google Places API is not configured' }, 503);
   let jobs;

@@ -6,7 +6,7 @@ export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
-  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN;
+  const secret = process.env.DIGIPIN_AUTOMATION_TOKEN?.trim();
   const cookie = request.cookies.get(SESSION_COOKIE_NAME)?.value;
 
   if (!verifySessionCookieValue(cookie, secret)) {
