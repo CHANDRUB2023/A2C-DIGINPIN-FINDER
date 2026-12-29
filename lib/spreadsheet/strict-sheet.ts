@@ -73,6 +73,7 @@ export interface SheetEntry {
   digipin?: string;
   existingDigipin?: string;
   originalLink: string;
+  urlQueryText?: string;
   verifiedMapsUrl?: string;
   linkStatus?: LinkVerificationStatus;
   linkReason?: string;
@@ -219,6 +220,25 @@ export function extractPlaceId(v: string, formula: string): string {
   if (m) return m[1];
   const cv = clean(v);
   return /^ChI[A-Za-z0-9_-]{7,252}$/.test(cv) ? cv : '';
+}
+
+export function extractMapsQueryFromUrl(rawUrl: string): string {
+  const u = clean(rawUrl);
+  if (!u) return '';
+  try {
+    const parsed = new URL(u);
+    const q = parsed.searchParams.get('query') || parsed.searchParams.get('q') || '';
+    if (q && !/^-?\d+(\.\d+)?,\s*-?\d+(\.\d+)?$/.test(q.trim()) && !/^place_id:/i.test(q.trim())) {
+      return decodeURIComponent(q.replace(/\+/g, ' ')).trim();
+    }
+    const placeMatch = parsed.pathname.match(/\/maps\/place\/([^/@]+)/i);
+    if (placeMatch && placeMatch[1]) {
+      return decodeURIComponent(placeMatch[1].replace(/\+/g, ' ')).trim();
+    }
+  } catch {
+    // Ignore malformed URL
+  }
+  return '';
 }
 
 function uniqueHeader(row: string[], name: string): number {
@@ -386,6 +406,7 @@ export function scanDistrictSheet(
       const id = `${sheet}!${a1}`;
       const linkHasFormula = linkFormula.trim().startsWith('=');
       const originalLink = link || (linkFormula && !linkHasFormula ? linkFormula.trim() : '');
+      const urlQueryText = extractMapsQueryFromUrl(originalLink);
 
       const fingerprint = JSON.stringify([
         g.category,
@@ -456,11 +477,11 @@ export function scanDistrictSheet(
         status = 'REVIEW_REQUIRED';
         reason = 'Missing usable Place ID or source name';
       } else if (!pid && expectedText) {
-        if (options.allowTextSearchFallback && (pincode || address || originalLink)) {
+        if (options.allowTextSearchFallback) {
           lookupKey = `TEXT:${expectedText.toLowerCase()}`;
           status = 'PENDING';
           reason = originalLink
-            ? 'Maps link lacks Place ID (e.g. shortened/search URL); queued for Place Name + Address verification'
+            ? 'Maps link lacks Place ID (e.g. search/shortened URL); queued for Place Name + Address verification'
             : 'Missing Maps link; queued for Place Name + Address verification';
         } else {
           status = 'REVIEW_REQUIRED';
@@ -492,6 +513,7 @@ export function scanDistrictSheet(
         ...(coordsValid ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
         ...(hasPin ? { existingDigipin: existing } : {}),
         originalLink,
+        ...(urlQueryText ? { urlQueryText } : {}),
         linkHasFormula,
         needsLat,
         needsLon,
@@ -611,6 +633,7 @@ export function scanWithManualMapping(
     const id = `${sheet}!${a1}`;
     const linkHasFormula = linkFormula.trim().startsWith('=');
     const originalLink = link || (linkFormula && !linkHasFormula ? linkFormula.trim() : '');
+    const urlQueryText = extractMapsQueryFromUrl(originalLink);
 
     const fingerprint = JSON.stringify([
       'VENUE',
@@ -701,6 +724,7 @@ export function scanWithManualMapping(
       ...(coordsValid ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
       ...(hasPin ? { existingDigipin: existing } : {}),
       originalLink,
+      ...(urlQueryText ? { urlQueryText } : {}),
       linkHasFormula,
       needsLat,
       needsLon,
@@ -768,6 +792,7 @@ export function buildPlaceJobs(
       ...(e.pincode ? { pincode: e.pincode } : {}),
       ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
       ...(e.originalLink ? { originalUrl: e.originalLink } : {}),
+      ...(e.urlQueryText ? { urlQueryText: e.urlQueryText } : {}),
     };
     job.refs.push(ref);
   }
@@ -800,7 +825,7 @@ export function checkResolveResponse(batch: PlaceJob[], body: unknown): Result[]
     if (
       !r ||
       exp === undefined ||
-      (r.placeId !== exp && r.lookupKey !== exp) ||
+      (r.placeId !== exp && r.originalPlaceId !== exp && r.lookupKey !== exp) ||
       seen.has(r.id) ||
       !['VERIFIED', 'REVIEW_REQUIRED', 'NOT_FOUND', 'RETRY_PENDING', 'FAILED'].includes(r.status)
     ) {

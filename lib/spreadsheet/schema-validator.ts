@@ -310,13 +310,36 @@ export function validateWorksheetSchema(
 
     const ref = refByRaw.get(rawCat) || refByNorm.get(normCat);
     if (!ref) {
+      if (!rawCat || seenCategories.has(rawCat)) {
+        mismatches.push({
+          worksheet,
+          expectedHeading: 'Unique facility category',
+          detectedHeading: String(subRow[nameIdx] || '(blank)'),
+          columnAddress: colLetter(nameIdx),
+          mismatchType: rawCat ? 'DUPLICATE_HEADING' : 'MISSING_HEADING',
+          resolutionStatus: 'SKIPPED_AMBIGUOUS',
+        });
+        return;
+      }
+      // Additional valid category (e.g., FLOWER SHOP, BOUQUET SHOP): map safely with alert!
+      seenCategories.add(rawCat);
       mismatches.push({
         worksheet,
-        expectedHeading: 'Known A2C facility category',
-        detectedHeading: String(subRow[nameIdx] || '(blank)'),
+        expectedHeading: 'Canonical A2C category',
+        detectedHeading: String(subRow[nameIdx]),
         columnAddress: colLetter(nameIdx),
         mismatchType: 'ADDITIONAL_HEADING',
-        resolutionStatus: 'SKIPPED_AMBIGUOUS',
+        resolutionStatus: 'MAPPED_SAFELY',
+      });
+      mappedGroups.push({
+        category: rawCat,
+        canonicalLabel: String(subRow[nameIdx]).trim(),
+        parentCategory: 'ADDITIONAL',
+        name: nameIdx,
+        link: i - 4,
+        latCol: i - 2,
+        lonCol: i - 1,
+        target: i,
       });
       return;
     }

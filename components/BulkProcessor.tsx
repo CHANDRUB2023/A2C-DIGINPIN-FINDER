@@ -35,7 +35,6 @@ import {
   runIntegrityAudit,
   generateIntegrityAuditCsv,
   generateLinkAuditCsv,
-  colIndexToLetter,
   type ManifestEntry,
   type SheetEntry,
   type SheetSummary,
@@ -50,7 +49,6 @@ import {
   type UniversalSheetAnalysis,
 } from '@/lib/spreadsheet/universal-detector';
 
-const MAX_UNIQUE_PLACE_IDS_PER_RUN = 50;
 const PILOT_UNIQUE_PLACE_IDS = 50;
 const INTERNAL_BATCH_SIZE = 50;
 const MAX_RETRY_ATTEMPTS = 3;
@@ -90,7 +88,7 @@ export default function BulkProcessor() {
 
   // Flat-file (<= 50 rows) state
   const [isFlatProcessing, setIsFlatProcessing] = useState(false);
-  const [flatProgress, setFlatProgress] = useState(0);
+  const [flatProgress] = useState(0);
   const [flatResults, setFlatResults] = useState<BulkResultItem[]>([]);
 
   // Strict / universal workbook state
@@ -106,6 +104,8 @@ export default function BulkProcessor() {
   const [manifest, setManifest] = useState<ManifestEntry[]>([]);
   const [schemaResults, setSchemaResults] = useState<SchemaValidationResult[]>([]);
   const [apiRequestCount, setApiRequestCount] = useState(0);
+  const [currentBatchNum, setCurrentBatchNum] = useState(0);
+  const [totalPlannedBatches, setTotalPlannedBatches] = useState(0);
   const [dryRunComplete, setDryRunComplete] = useState(false);
   const [orphanInfo, setOrphanInfo] = useState<Record<string, number[]>>({});
 
@@ -414,7 +414,7 @@ export default function BulkProcessor() {
   };
 
   const executeBatchRun = async (options: {
-    maxUniqueIds: number;
+    maxUniqueIds?: number;
     retryMode?: boolean;
   }) => {
     if (!dryRunComplete) return;
@@ -440,30 +440,36 @@ export default function BulkProcessor() {
     const entryById = new Map(currentEntries.map((e) => [e.id, e]));
 
     const allJobs = buildPlaceJobs(currentEntries, targetStatuses);
-    const jobsToRun = allJobs.slice(0, options.maxUniqueIds);
+    const jobsToRun =
+      options.maxUniqueIds !== undefined ? allJobs.slice(0, options.maxUniqueIds) : allJobs;
 
     if (jobsToRun.length === 0) {
-      setRunMessage('No eligible pending/retry Place IDs remaining.');
+      setRunMessage('No eligible pending/retry locations remaining.');
       setIsRunning(false);
       return;
     }
+
+    const totalBatches = Math.ceil(jobsToRun.length / INTERNAL_BATCH_SIZE);
+    setTotalPlannedBatches(totalBatches);
 
     try {
       for (let i = 0; i < jobsToRun.length; i += INTERNAL_BATCH_SIZE) {
         if (pauseRequestedRef.current) {
           setIsPaused(true);
           setRunMessage(
-            `Paused after processing ${i} of ${jobsToRun.length} unique Place IDs. Checkpoint saved.`
+            `Paused after processing ${i} of ${jobsToRun.length} unique locations. Checkpoint saved.`
           );
           break;
         }
 
+        const batchNum = Math.floor(i / INTERNAL_BATCH_SIZE) + 1;
+        setCurrentBatchNum(batchNum);
         const batch = jobsToRun.slice(i, i + INTERNAL_BATCH_SIZE);
         setRunMessage(
-          `Processing batch ${Math.floor(i / INTERNAL_BATCH_SIZE) + 1} (${Math.min(
+          `Processing batch ${batchNum} of ${totalBatches} (${Math.min(
             i + batch.length,
             jobsToRun.length
-          )} / ${jobsToRun.length} unique Place IDs)...`
+          )} / ${jobsToRun.length} unique locations)...`
         );
 
         let batchResults = null;
@@ -593,8 +599,13 @@ export default function BulkProcessor() {
       }
 
       if (!pauseRequestedRef.current) {
+        const remainingPending = currentEntries.filter((e) =>
+          ['PENDING', 'RETRY_PENDING'].includes(e.status)
+        ).length;
         setRunMessage(
-          `Completed ${jobsToRun.length} unique Place IDs. Checkpoint saved. You can download the updated Excel workbook or audit report.`
+          remainingPending > 0
+            ? `Processed ${jobsToRun.length} unique locations. ${remainingPending} entries still pending (run Full Workbook Mode or Resume to continue).`
+            : `Completed all ${jobsToRun.length} unique locations across ${totalBatches} batch(es). Checkpoint saved.`
         );
       }
     } catch (err) {
@@ -1163,7 +1174,7 @@ export default function BulkProcessor() {
                       {schemaResults.map((s) => `${s.worksheet}: ${s.compatibility}`).join(' | ')}
                     </span>
                     <span className="text-slate-600">
-                      Planned 50-ID Batches: {Math.ceil(summary.uniquePendingPlaceIds / 50)}
+                      Batch: {currentBatchNum}/{totalPlannedBatches || Math.ceil(summary.uniquePendingPlaceIds / 50)}
                     </span>
                   </div>
                   <div className="flex flex-wrap gap-3 text-[11px] text-slate-700 pt-1 border-t border-slate-200">
@@ -1200,7 +1211,7 @@ export default function BulkProcessor() {
                     ) : (
                       <Lock className="w-3.5 h-3.5 text-slate-500" />
                     )}
-                    2. Paid Google Places API Processing (Max {MAX_UNIQUE_PLACE_IDS_PER_RUN} unique IDs / run)
+                    2. Paid Google Places API Processing ({INTERNAL_BATCH_SIZE} unique locations / batch)
                   </span>
                   {sessionStatus.authenticated && (
                     <button
@@ -1241,8 +1252,9 @@ export default function BulkProcessor() {
                         className="mt-0.5"
                       />
                       <span>
-                        I approve paid Google Places API (New) Place Details requests for up to{' '}
-                        <strong>{MAX_UNIQUE_PLACE_IDS_PER_RUN}</strong> unique Place IDs per batch.
+                        I approve paid Google Places API (New) requests for{' '}
+                        <strong>{PILOT_UNIQUE_PLACE_IDS}-location Pilot</strong> or{' '}
+                        <strong>Full Workbook Mode</strong> ({INTERNAL_BATCH_SIZE} unique locations per batch).
                       </span>
                     </label>
 
@@ -1259,14 +1271,12 @@ export default function BulkProcessor() {
                         className="flex-1 min-w-[140px] bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5" />
-                        <span>Start 50-Location Pilot</span>
+                        <span>Pilot Mode (50 max)</span>
                       </button>
 
                       <button
                         type="button"
-                        onClick={() =>
-                          executeBatchRun({ maxUniqueIds: MAX_UNIQUE_PLACE_IDS_PER_RUN })
-                        }
+                        onClick={() => executeBatchRun({})}
                         disabled={
                           isRunning ||
                           !paidRunApproved ||
@@ -1276,7 +1286,11 @@ export default function BulkProcessor() {
                         className="flex-1 min-w-[160px] bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{isPaused ? 'Resume Batch (50 max)' : 'Start Approved Batch (50 max)'}</span>
+                        <span>
+                          {isPaused
+                            ? 'Resume Full Workbook'
+                            : `Full Workbook Mode (${summary.uniquePendingPlaceIds} unique)`}
+                        </span>
                       </button>
 
                       {isRunning && (
@@ -1297,7 +1311,6 @@ export default function BulkProcessor() {
                           type="button"
                           onClick={() =>
                             executeBatchRun({
-                              maxUniqueIds: MAX_UNIQUE_PLACE_IDS_PER_RUN,
                               retryMode: true,
                             })
                           }

@@ -28,6 +28,7 @@ export type Reference = {
   lat?: number;
   lon?: number;
   originalUrl?: string;
+  urlQueryText?: string;
 };
 
 export type PlaceJob = {
@@ -57,6 +58,7 @@ export type LinkVerificationStatus =
 export type Result = {
   id: string;
   placeId: string;
+  originalPlaceId?: string;
   lookupKey?: string;
   status: 'VERIFIED' | 'REVIEW_REQUIRED' | 'NOT_FOUND' | 'RETRY_PENDING' | 'FAILED';
   reason: string;
@@ -170,17 +172,27 @@ function matchesName(returned: string, source: string, explicitPlaceName?: strin
   const a = normalizeLocationText(returned);
   if (a.length < 3) return false;
   const b = normalizeLocationText(explicitPlaceName ? `${explicitPlaceName} ${source}` : source);
-  if (` ${b} `.includes(` ${a} `)) return true;
+  if (` ${b} `.includes(` ${a} `) || ` ${a} `.includes(` ${b} `)) return true;
 
-  // Allow token-level match when all significant returned tokens appear in source
-  // (handles word order differences, punctuation, or Tamil+English combined names).
+  // Token-level match: handles word order, punctuation, Tamil/English transliteration, or extra descriptors
   const aTokens = a.split(' ').filter((t) => t.length >= 2);
-  const bTokens = new Set(b.split(' '));
-  if (aTokens.length >= 2 && aTokens.every((t) => bTokens.has(t))) return true;
+  const bTokens = b.split(' ').filter((t) => t.length >= 2);
+  const aSet = new Set(aTokens);
+  const bSet = new Set(bTokens);
+  if (aTokens.length >= 1 && aTokens.every((t) => bSet.has(t))) return true;
+  if (bTokens.length >= 2 && bTokens.every((t) => aSet.has(t))) return true;
+
+  // Allow >= 75% overlap when both names have >= 2 meaningful tokens (>= 3 chars)
+  const aSig = aTokens.filter((t) => t.length >= 3);
+  const bSig = new Set(bTokens.filter((t) => t.length >= 3));
+  if (aSig.length >= 2) {
+    const shared = aSig.filter((t) => bSig.has(t)).length;
+    if (shared / aSig.length >= 0.75) return true;
+  }
   return false;
 }
 
-function matchesAddressEvidence(place: Place, source: string, name: string): boolean {
+function matchesAddressEvidence(place: Place, source: string, name: string, urlQueryText?: string): boolean {
   const nameTokens = new Set(normalizeLocationText(name).split(' '));
   const tokens = (s: string) =>
     new Set(
@@ -188,10 +200,11 @@ function matchesAddressEvidence(place: Place, source: string, name: string): boo
         .split(' ')
         .filter((t) => t.length >= 3 && !GENERIC_ADDRESS_TOKENS.has(t) && !nameTokens.has(t) && !/^\d+$/.test(t))
     );
-  const a = tokens(source);
+  const combinedSource = urlQueryText ? `${source} ${urlQueryText}` : source;
+  const a = tokens(combinedSource);
   const b = tokens(typeof place.formattedAddress === 'string' ? place.formattedAddress : '');
   const overlap = [...a].filter((t) => b.has(t));
-  return overlap.length >= 2;
+  return overlap.length >= 1;
 }
 
 function component(place: Place, type: string) {
@@ -324,7 +337,7 @@ function validatePlaceForRef(
     pincodeConfirmed = true;
   }
 
-  const addressMatched = matchesAddressEvidence(place, ref.expectedText, name);
+  const addressMatched = matchesAddressEvidence(place, ref.expectedText, name, ref.urlQueryText);
   if (!ref.pincode && !addressMatched) {
     return fail('REVIEW_REQUIRED', 'No source pincode and insufficient independent address match');
   }
@@ -423,9 +436,12 @@ async function searchByTextForRef(
   encode: Encoder,
   request: typeof fetch,
   lookupKey?: string,
-  corroborate?: boolean
+  corroborate?: boolean,
+  originalPlaceId?: string
 ): Promise<Result | null> {
-  const queryText = [ref.placeName, ref.address || ref.expectedText, ref.pincode].filter(Boolean).join(', ');
+  const queryText = [ref.placeName, ref.address || ref.expectedText, ref.pincode, ref.urlQueryText]
+    .filter(Boolean)
+    .join(', ');
   if (!queryText.trim()) return null;
 
   try {
@@ -467,7 +483,9 @@ async function searchByTextForRef(
       ? 'Replaced incorrect/outdated Google Maps link with verified Place ID URL'
       : 'Added verified Google Maps Place ID link';
 
-    return validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', lookupKey, linkStatus, linkReason);
+    const res = validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', lookupKey, linkStatus, linkReason);
+    if (originalPlaceId) res.originalPlaceId = originalPlaceId;
+    return res;
   } catch {
     return null;
   }
@@ -535,7 +553,7 @@ export async function resolvePlace(
       if (options.autoCorrectLinks) {
         const corrected = await Promise.all(
           job.refs.map((ref) =>
-            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate)
+            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate, pid)
           )
         );
         if (corrected.some((c) => c !== null)) {
@@ -554,7 +572,7 @@ export async function resolvePlace(
       if (options.autoCorrectLinks) {
         const corrected = await Promise.all(
           job.refs.map((ref) =>
-            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate)
+            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate, pid)
           )
         );
         if (corrected.some((c) => c !== null)) {
@@ -593,7 +611,8 @@ export async function resolvePlace(
             encode,
             request,
             job.lookupKey,
-            options.corroborate
+            options.corroborate,
+            pid
           );
           out.push(replacement || r);
         } else {
