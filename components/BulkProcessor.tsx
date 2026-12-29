@@ -432,7 +432,7 @@ export default function BulkProcessor() {
     setErrorBanner(null);
 
     const targetStatuses: SheetEntry['status'][] = options.retryMode
-      ? ['RETRY_PENDING', 'FAILED']
+      ? ['RETRY_PENDING', 'FAILED', 'REVIEW_REQUIRED']
       : ['PENDING', 'RETRY_PENDING'];
 
     const currentEntries = entries.map((e) => ({ ...e }));
@@ -796,7 +796,9 @@ export default function BulkProcessor() {
     : 0;
   const failedCount = summary ? summary.statuses.FAILED + summary.statuses.NOT_FOUND : 0;
   const pendingCount = summary ? summary.statuses.PENDING + summary.statuses.RETRY_PENDING : 0;
-  const retryableCount = summary ? summary.statuses.RETRY_PENDING + summary.statuses.FAILED : 0;
+  const retryableCount = summary
+    ? summary.statuses.RETRY_PENDING + summary.statuses.FAILED + summary.statuses.REVIEW_REQUIRED
+    : 0;
 
   const flatMatchedCount = flatResults.filter((r) => r.status === 'MATCHED').length;
   const flatAmbiguousCount = flatResults.filter((r) => r.status === 'AMBIGUOUS').length;
@@ -1269,7 +1271,7 @@ export default function BulkProcessor() {
                           className="bg-rose-600 hover:bg-rose-700 disabled:bg-slate-300 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center gap-1.5 cursor-pointer"
                         >
                           <RotateCcw className="w-3.5 h-3.5" />
-                          <span>Retry Failed ({retryableCount})</span>
+                          <span>Reverify / Retry Unresolved ({retryableCount})</span>
                         </button>
                       )}
                     </div>

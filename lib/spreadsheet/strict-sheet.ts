@@ -784,6 +784,7 @@ export function buildPlaceJobs(
       expectedText: e.expectedText,
       ...(e.placeName ? { placeName: e.placeName } : {}),
       ...(e.address ? { address: e.address } : {}),
+      ...(e.category && e.category !== 'VENUE' ? { category: e.category } : {}),
       ...(e.pincode ? { pincode: e.pincode } : {}),
       ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
       ...(e.originalLink ? { originalUrl: e.originalLink } : {}),

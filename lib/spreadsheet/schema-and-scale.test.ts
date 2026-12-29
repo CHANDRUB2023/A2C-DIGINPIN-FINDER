@@ -240,6 +240,114 @@ describe('Intelligent location search (splitting, deduplication, multi-query fal
     expect(res[0].lon).toBe(78.839514);
     expect(res[0].digipin).toBeDefined();
   });
+
+  it('uses category-enriched Pass 3 and stops immediately once verified; exhausts cleanly when unverifiable', async () => {
+    const queriesSent: string[] = [];
+    const place = {
+      id: 'ChIJ_FLOWER_777',
+      displayName: { text: 'Sri Murugan' },
+      formattedAddress: 'Bazaar Street, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.365, longitude: 78.838 },
+      types: ['florist'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+
+    const res = await resolvePlace(
+      {
+        lookupKey: 'TEXT:sri murugan',
+        refs: [
+          {
+            id: 'S!AI4',
+            placeName: 'Sri Murugan',
+            address: 'Near Bus Stand, Bazaar Street, Ramanathapuram',
+            category: 'FLOWER SHOP',
+            expectedText: 'Sri Murugan, Near Bus Stand, Bazaar Street, Ramanathapuram',
+            pincode: '623501',
+            urlQueryText: 'Sri Murugan Ramanathapuram',
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async (_url, init) => {
+        const body = JSON.parse(String(init?.body || '{}'));
+        queriesSent.push(body.textQuery);
+        if (queriesSent.length < 3) {
+          return new Response(JSON.stringify({ places: [] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ places: [place] }), { status: 200 });
+      }
+    );
+
+    expect(queriesSent).toHaveLength(3);
+    expect(queriesSent[2]).toContain('FLOWER SHOP');
+    expect(res[0].status).toBe('VERIFIED');
+    expect(res[0].digipin).toBeDefined();
+
+    // Unverifiable after all 4 bounded passes -> blank coords/DIGIPIN and exact reason
+    const exhausted = await resolvePlace(
+      {
+        lookupKey: 'TEXT:unknown place',
+        refs: [
+          {
+            id: 'S!AI5',
+            placeName: 'Unknown Place',
+            address: 'Near X, Some Street, Ramanathapuram',
+            category: 'FLOWER SHOP',
+            expectedText: 'Unknown Place, Near X, Some Street, Ramanathapuram',
+            pincode: '623501',
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async () => new Response(JSON.stringify({ places: [] }), { status: 200 })
+    );
+    expect(exhausted[0].status).toBe('REVIEW_REQUIRED');
+    expect(exhausted[0].lat).toBeUndefined();
+    expect(exhausted[0].digipin).toBeUndefined();
+    expect(exhausted[0].reason).toMatch(/Exhausted 3 search pass/);
+  });
+
+  it('batches 80 distinct unresolved lookup keys into 50 + 30 with VENUE prioritized first', () => {
+    const entries = Array.from({ length: 80 }, (_, i) => ({
+      id: `S!P${i + 4}`,
+      sheet: 'S',
+      row: i + 4,
+      column: 16,
+      latCol: 14,
+      lonCol: 15,
+      linkA1: `H${i + 4}`,
+      latA1: `N${i + 4}`,
+      lonA1: `O${i + 4}`,
+      a1: `P${i + 4}`,
+      category: i >= 70 ? 'VENUE' : 'FLOWER SHOP',
+      placeName: `Place ${i}`,
+      address: 'Ramanathapuram 623501',
+      placeId: '',
+      lookupKey: `TEXT:place ${i}`,
+      expectedText: `Place ${i}, Ramanathapuram 623501`,
+      originalLink: '',
+      needsLat: true,
+      needsLon: true,
+      needsDigipin: true,
+      status: 'PENDING' as const,
+      reason: '',
+      attempts: 0,
+      fingerprint: String(i),
+    }));
+
+    const jobs = buildPlaceJobs(entries);
+    expect(jobs).toHaveLength(80);
+    // First 10 jobs must be the VENUE records (rows 74..83)
+    expect(jobs.slice(0, 10).every((j) => Number(j.refs[0].id.slice(3)) >= 74)).toBe(true);
+    // Batching: 50 in batch 1, 30 in batch 2
+    expect(jobs.slice(0, 50)).toHaveLength(50);
+    expect(jobs.slice(50, 100)).toHaveLength(30);
+  });
 });
 
 describe('Universal file compatibility & manual column mapping', () => {

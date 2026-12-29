@@ -22,6 +22,7 @@ export type Reference = {
   expectedText: string;
   placeName?: string;
   address?: string;
+  category?: string;
   pincode?: string;
   district?: string;
   state?: string;
@@ -278,7 +279,7 @@ export function splitCombinedNameAndAddress(
   };
 }
 
-export function buildDeduplicatedQueries(ref: Reference): string[] {
+export function buildDeduplicatedQueries(ref: Reference, maxPasses = 4): string[] {
   const { placeName, address } = splitCombinedNameAndAddress(
     ref.expectedText,
     ref.placeName,
@@ -300,18 +301,33 @@ export function buildDeduplicatedQueries(ref: Reference): string[] {
     return out.join(', ');
   };
 
+  // Pass 1: Exact deduplicated placeName + address + pincode
   const q1 = dedupeSegments([placeName, address, ref.pincode]);
-  // Alternative 2: remove noisy "Near / Opp / No." prefixes from address segments
+
+  // Pass 2: Cleaned address (strip Near/Opp/Behind/No. landmark prefixes) + district/pincode
   const cleanedAddress = address
     .split(',')
     .map((s) => s.trim())
     .filter((s) => s && !/^(near|opp|opposite|behind|beside|no\.?\s*\d)/i.test(s))
     .join(', ');
-  const q2 = dedupeSegments([placeName, cleanedAddress, ref.pincode]);
-  // Alternative 3: read-only URL query text if available
-  const q3 = ref.urlQueryText ? dedupeSegments([ref.urlQueryText, ref.pincode]) : '';
+  const q2 = dedupeSegments([placeName, cleanedAddress, ref.district, ref.pincode]);
 
-  return [...new Set([q1, q2, q3].filter((q) => q.length >= 3))];
+  // Pass 3: Category-enriched query (e.g. "Sri Murugan, FLOWER SHOP, Ramanathapuram")
+  const normCat = ref.category ? normalizeLocationText(ref.category) : '';
+  const normName = normalizeLocationText(placeName);
+  const useCategory =
+    Boolean(normCat) && normCat !== 'venue' && normCat !== 'name' && !normName.includes(normCat);
+  const localityTail = cleanedAddress.split(',').slice(-2).join(', ');
+  const q3 = useCategory
+    ? dedupeSegments([placeName, ref.category, localityTail || ref.district, ref.pincode])
+    : '';
+
+  // Pass 4: Read-only URL query text + district/pincode
+  const q4 = ref.urlQueryText
+    ? dedupeSegments([ref.urlQueryText, ref.district, ref.pincode])
+    : '';
+
+  return [...new Set([q1, q2, q3, q4].filter((q) => q.length >= 3))].slice(0, Math.max(1, maxPasses));
 }
 
 function validatePlaceForRef(
@@ -505,7 +521,7 @@ export async function resolvePlace(
   key: string,
   encode: Encoder,
   request: typeof fetch = fetch,
-  options: { corroborate?: boolean; autoCorrectLinks?: boolean } = {}
+  options: { corroborate?: boolean; autoCorrectLinks?: boolean; maxSearchPasses?: number } = {}
 ): Promise<Result[]> {
   const pid = job.placeId || '';
   const all = (status: Result['status'], reason: string): Result[] =>
@@ -621,12 +637,14 @@ export async function resolvePlace(
     return p1Results;
   }
 
-  // Priority 2: Place Name + Full Address Search (multi-query with deduplication)
+  // Priority 2: Place Name + Full Address Search (bounded multi-pass recovery)
   const primaryRef = job.refs[0];
-  const queries = buildDeduplicatedQueries(primaryRef);
+  const queries = buildDeduplicatedQueries(primaryRef, options.maxSearchPasses ?? 4);
   let lastTransientError: Result[] | null = null;
+  let totalCandidatesSeen = 0;
 
-  for (const queryText of queries) {
+  for (let passIdx = 0; passIdx < queries.length; passIdx++) {
+    const queryText = queries[passIdx];
     let candidates: Place[] = [];
     try {
       const response = await request('https://places.googleapis.com/v1/places:searchText', {
@@ -647,7 +665,7 @@ export async function resolvePlace(
       });
 
       if (response.status === 429 || response.status === 408 || response.status >= 500) {
-        lastTransientError = all('RETRY_PENDING', `Google Text Search HTTP ${response.status}`);
+        lastTransientError = all('RETRY_PENDING', `Google Text Search HTTP ${response.status} (pass ${passIdx + 1})`);
         continue;
       }
       if (!response.ok) {
@@ -655,8 +673,9 @@ export async function resolvePlace(
       }
       const data = (await response.json()) as { places?: Place[] };
       candidates = Array.isArray(data.places) ? data.places : [];
+      totalCandidatesSeen += candidates.length;
     } catch {
-      lastTransientError = all('RETRY_PENDING', 'Google Text Search timed out or returned invalid data');
+      lastTransientError = all('RETRY_PENDING', `Google Text Search timed out (pass ${passIdx + 1})`);
       continue;
     }
 
@@ -667,7 +686,10 @@ export async function resolvePlace(
     );
 
     if (verifiedPlaces.length > 1) {
-      return all('REVIEW_REQUIRED', 'Multiple plausible candidates returned; manual review required');
+      return all(
+        'REVIEW_REQUIRED',
+        `Multiple plausible candidates (${verifiedPlaces.length}) returned on pass ${passIdx + 1}; skipped for safety`
+      );
     }
 
     if (verifiedPlaces.length === 1) {
@@ -686,5 +708,8 @@ export async function resolvePlace(
   }
 
   if (lastTransientError) return lastTransientError;
-  return all('REVIEW_REQUIRED', 'No text search candidate passed strict identity and address verification');
+  return all(
+    'REVIEW_REQUIRED',
+    `Exhausted ${queries.length} search pass(es) (${totalCandidatesSeen} candidate(s) evaluated); no unambiguous verified match`
+  );
 }
