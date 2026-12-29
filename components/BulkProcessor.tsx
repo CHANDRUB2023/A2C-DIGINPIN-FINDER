@@ -26,6 +26,7 @@ import {
 } from '@/lib/spreadsheet/xlsx-xml';
 import {
   scanDistrictSheet,
+  scanWithManualMapping,
   buildPlaceJobs,
   checkResolveResponse,
   summarizeEntries,
@@ -34,15 +35,20 @@ import {
   runIntegrityAudit,
   generateIntegrityAuditCsv,
   generateLinkAuditCsv,
+  colIndexToLetter,
   type ManifestEntry,
   type SheetEntry,
   type SheetSummary,
 } from '@/lib/spreadsheet/strict-sheet';
 import {
-  validateWorksheetSchema,
   generateSchemaReportCsv,
   type SchemaValidationResult,
 } from '@/lib/spreadsheet/schema-validator';
+import {
+  analyzeWorksheetUniversally,
+  type ManualColumnMapping,
+  type UniversalSheetAnalysis,
+} from '@/lib/spreadsheet/universal-detector';
 
 const MAX_UNIQUE_PLACE_IDS_PER_RUN = 50;
 const PILOT_UNIQUE_PLACE_IDS = 50;
@@ -53,6 +59,9 @@ interface SheetCandidateInfo {
   name: string;
   part: string;
   isDistrict: boolean;
+  analysis?: UniversalSheetAnalysis;
+  values?: string[][];
+  formulas?: string[][];
   schema?: SchemaValidationResult;
   error?: string;
 }
@@ -84,11 +93,15 @@ export default function BulkProcessor() {
   const [flatProgress, setFlatProgress] = useState(0);
   const [flatResults, setFlatResults] = useState<BulkResultItem[]>([]);
 
-  // Strict district workbook state
+  // Strict / universal workbook state
   const [archive, setArchive] = useState<XlsxArchive | null>(null);
+  const [fileFormat, setFileFormat] = useState<'xlsx' | 'xls' | 'csv'>('xlsx');
+  const [formatNotice, setFormatNotice] = useState<string | null>(null);
   const [workbookHash, setWorkbookHash] = useState<string>('');
   const [sheetInfos, setSheetInfos] = useState<SheetCandidateInfo[]>([]);
   const [selectedSheets, setSelectedSheets] = useState<string[]>([]);
+  const [manualMappings, setManualMappings] = useState<Record<string, ManualColumnMapping>>({});
+  const [newHeaderCellsByPart, setNewHeaderCellsByPart] = useState<Record<string, Record<string, string>>>({});
   const [entries, setEntries] = useState<SheetEntry[]>([]);
   const [manifest, setManifest] = useState<ManifestEntry[]>([]);
   const [schemaResults, setSchemaResults] = useState<SchemaValidationResult[]>([]);
@@ -194,9 +207,13 @@ export default function BulkProcessor() {
     if (!file) return;
 
     setErrorBanner(null);
+    setFormatNotice(null);
     setFileName(file.name);
     setFlatResults([]);
     setEntries([]);
+    setManifest([]);
+    setSchemaResults([]);
+    setNewHeaderCellsByPart({});
     setDryRunComplete(false);
     setIsPaused(false);
     setRunMessage('');
@@ -204,119 +221,104 @@ export default function BulkProcessor() {
     try {
       const arrayBuffer = await file.arrayBuffer();
       const bytes = new Uint8Array(arrayBuffer);
-      const isXlsx = file.name.toLowerCase().endsWith('.xlsx');
+      const lowerName = file.name.toLowerCase();
+      const ext: 'xlsx' | 'xls' | 'csv' = lowerName.endsWith('.csv')
+        ? 'csv'
+        : lowerName.endsWith('.xls')
+          ? 'xls'
+          : 'xlsx';
+      setFileFormat(ext);
 
-      if (isXlsx) {
-        const parsedArchive = parseXlsxArchive(bytes);
-        const hash = await sha256Hex(bytes);
+      const hash = await sha256Hex(bytes);
+      setWorkbookHash(hash);
 
-        const infos: SheetCandidateInfo[] = parsedArchive.sheets.map((s) => {
+      let parsedArchive: XlsxArchive | null = null;
+      const infos: SheetCandidateInfo[] = [];
+
+      if (ext === 'xlsx') {
+        parsedArchive = parseXlsxArchive(bytes);
+        for (const s of parsedArchive.sheets) {
           try {
             const { values, formulas } = readXlsxSheet(parsedArchive, s.part);
-            const schema = validateWorksheetSchema(s.name, values);
-            if (schema.compatibility === 'UNSUPPORTED FORMAT' || schema.mappedGroups.length === 0) {
-              return {
-                name: s.name,
-                part: s.part,
-                isDistrict: false,
-                schema,
-                error: 'UNSUPPORTED FORMAT: no reliable A2C location groups detected',
-              };
-            }
-            scanDistrictSheet(s.name, values, formulas, { allowPartialSchema: true, workbookId: hash });
-            return { name: s.name, part: s.part, isDistrict: true, schema };
+            const analysis = analyzeWorksheetUniversally(s.name, values);
+            infos.push({
+              name: s.name,
+              part: s.part,
+              isDistrict: true,
+              analysis,
+              values,
+              formulas,
+              schema: analysis.a2cSchema,
+            });
           } catch (err) {
-            return {
+            infos.push({
               name: s.name,
               part: s.part,
               isDistrict: false,
-              error: err instanceof Error ? err.message : 'Not a compatible district sheet',
-            };
+              error: err instanceof Error ? err.message : 'Unable to read worksheet',
+            });
           }
-        });
-
-        const districtSheets = infos.filter((i) => i.isDistrict);
-        if (parsedArchive.sheets.length > 1 || districtSheets.length > 0) {
-          setMode('strict');
-          setArchive(parsedArchive);
-          setWorkbookHash(hash);
-          setSheetInfos(infos);
-
-          // Default selection: Ramanathapuram if present, else first district sheet
-          const ramanathapuram = districtSheets.find(
-            (d) => d.name.trim().toLowerCase() === 'ramanathapuram'
+        }
+      } else {
+        setFormatNotice(
+          ext === 'csv'
+            ? 'CSV format detected: CSV files do not support multiple sheets, styles, or Excel formulas. Enriched output will be exported as a new .xlsx workbook.'
+            : 'Legacy .xls format detected: Binary .xls formatting/macros cannot be preserved losslessly. Enriched output will be exported as a new .xlsx workbook.'
+        );
+        const wb = XLSX.read(arrayBuffer, { type: 'array' });
+        for (let sIdx = 0; sIdx < wb.SheetNames.length; sIdx++) {
+          const sName = wb.SheetNames[sIdx];
+          const ws = wb.Sheets[sName];
+          const rawRows = XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, defval: '' });
+          const values: string[][] = rawRows.map((row) =>
+            Array.isArray(row) ? row.map((v) => String(v ?? '')) : []
           );
-          const defaultSelection = ramanathapuram
-            ? [ramanathapuram.name]
-            : districtSheets.length > 0
-              ? [districtSheets[0].name]
-              : [];
-          setSelectedSheets(defaultSelection);
-          return;
+          const formulas: string[][] = values.map((row) => row.map(() => ''));
+          for (const [addr, cellObj] of Object.entries(ws)) {
+            if (addr.startsWith('!') || !cellObj || typeof cellObj !== 'object') continue;
+            const c = cellObj as { f?: string; l?: { Target?: string } };
+            const decoded = XLSX.utils.decode_cell(addr);
+            if (!formulas[decoded.r]) formulas[decoded.r] = [];
+            if (c.f) formulas[decoded.r][decoded.c] = `=${c.f}`;
+            else if (c.l?.Target) formulas[decoded.r][decoded.c] = c.l.Target;
+          }
+          const analysis = analyzeWorksheetUniversally(sName, values);
+          infos.push({
+            name: sName,
+            part: `sheet-${sIdx + 1}`,
+            isDistrict: true,
+            analysis,
+            values,
+            formulas,
+            schema: analysis.a2cSchema,
+          });
         }
       }
 
-      // Fall back to existing flat-file processor (CSV / XLS / single flat XLSX <= 50 rows)
-      setMode('flat');
-      setIsFlatProcessing(true);
-      setFlatProgress(10);
-
-      const workbook = XLSX.read(arrayBuffer);
-      const firstSheetName = workbook.SheetNames[0];
-      const worksheet = workbook.Sheets[firstSheetName];
-      const jsonRows: Record<string, unknown>[] = XLSX.utils.sheet_to_json(worksheet);
-
-      if (jsonRows.length === 0) {
-        setErrorBanner('Uploaded file is empty.');
-        setIsFlatProcessing(false);
-        return;
+      const initialMappings: Record<string, ManualColumnMapping> = {};
+      for (const info of infos) {
+        if (info.analysis) {
+          initialMappings[info.name] = info.analysis.suggestedMapping;
+        }
       }
 
-      if (workbook.SheetNames.length !== 1 || jsonRows.length > 50) {
-        setErrorBanner(
-          'Flat-file mode supports 1 worksheet with at most 50 rows. Upload a 29-group .xlsx district workbook for strict batch processing.'
-        );
-        setIsFlatProcessing(false);
-        return;
-      }
+      setMode('strict');
+      setArchive(parsedArchive);
+      setSheetInfos(infos);
+      setManualMappings(initialMappings);
 
-      const items = jsonRows.map((r, idx) => {
-        const row = r as Record<string, string | number | undefined>;
-        const getStr = (...keys: string[]) => {
-          for (const k of keys) {
-            if (row[k] !== undefined && row[k] !== null) return String(row[k]);
-          }
-          return '';
-        };
-        const latVal = getStr('lat', 'latitude', 'Lat');
-        const lonVal = getStr('lon', 'longitude', 'Lon');
-        return {
-          id: getStr('id', 'ID') || `row-${idx + 1}`,
-          name: getStr('name', 'Name', 'venue', 'Venue', 'place'),
-          address: getStr('address', 'Address', 'street'),
-          city: getStr('city', 'City'),
-          district: getStr('district', 'District'),
-          state: getStr('state', 'State'),
-          pincode: getStr('pincode', 'Pincode', 'postalcode'),
-          lat: latVal ? parseFloat(latVal) : undefined,
-          lon: lonVal ? parseFloat(lonVal) : undefined,
-        };
-      });
-
-      setFlatProgress(40);
-      const response = await fetch('/api/bulk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items }),
-      });
-
-      if (!response.ok) {
-        throw new Error(`Bulk processing failed with status ${response.status}`);
-      }
-
-      const resData = await response.json();
-      setFlatResults(resData.results || []);
-      setFlatProgress(100);
+      const eligibleSheets = infos.filter((i) => i.isDistrict);
+      const ramanathapuram = eligibleSheets.find(
+        (d) => d.name.trim().toLowerCase() === 'ramanathapuram'
+      );
+      setSelectedSheets(
+        ramanathapuram
+          ? [ramanathapuram.name]
+          : eligibleSheets.length > 0
+            ? [eligibleSheets[0].name]
+            : []
+      );
+      return;
     } catch (error) {
       console.error('Bulk upload error:', error);
       setErrorBanner(
@@ -336,7 +338,7 @@ export default function BulkProcessor() {
   };
 
   const runDryRunValidation = () => {
-    if (!archive || selectedSheets.length === 0) return;
+    if (selectedSheets.length === 0) return;
     setErrorBanner(null);
 
     const existingCp = loadCheckpoint(workbookHash, selectedSheets);
@@ -350,19 +352,37 @@ export default function BulkProcessor() {
     const allEntries: SheetEntry[] = [];
     const allManifest: ManifestEntry[] = [];
     const allSchemas: SchemaValidationResult[] = [];
+    const nextHeaderCells: Record<string, Record<string, string>> = {};
     const orphans: Record<string, number[]> = {};
 
     try {
       for (const sheetName of selectedSheets) {
         const info = sheetInfos.find((s) => s.name === sheetName);
-        if (!info || !info.isDistrict) {
-          throw new Error(`Sheet "${sheetName}" does not match the strict A2C district layout.`);
+        if (!info || !info.values || !info.formulas) {
+          throw new Error(`Sheet "${sheetName}" could not be read.`);
         }
-        const { values, formulas } = readXlsxSheet(archive, info.part);
-        const plan = scanDistrictSheet(sheetName, values, formulas, {
-          allowPartialSchema: true,
-          workbookId: workbookHash,
-        });
+        const values = info.values;
+        const formulas = info.formulas;
+        const mode = info.analysis?.mode;
+
+        const plan =
+          mode === 'A2C_DISTRICT'
+            ? scanDistrictSheet(sheetName, values, formulas, {
+                allowPartialSchema: true,
+                allowTextSearchFallback: true,
+                workbookId: workbookHash,
+              })
+            : scanWithManualMapping(
+                sheetName,
+                values,
+                formulas,
+                manualMappings[sheetName] || info.analysis!.suggestedMapping,
+                { workbookId: workbookHash }
+              );
+
+        if (plan.newHeaderCells) {
+          nextHeaderCells[info.part] = plan.newHeaderCells;
+        }
         if (plan.schemaValidation) allSchemas.push(plan.schemaValidation);
         if (plan.manifest) allManifest.push(...plan.manifest);
         if (plan.orphanRows.length > 0) {
@@ -380,6 +400,7 @@ export default function BulkProcessor() {
       setEntries(allEntries);
       setManifest(allManifest);
       setSchemaResults(allSchemas);
+      setNewHeaderCellsByPart(nextHeaderCells);
       setOrphanInfo(orphans);
       setDryRunComplete(true);
       setRunMessage(
@@ -396,7 +417,7 @@ export default function BulkProcessor() {
     maxUniqueIds: number;
     retryMode?: boolean;
   }) => {
-    if (!archive || !dryRunComplete) return;
+    if (!dryRunComplete) return;
     if (!sessionStatus.authenticated) {
       setErrorBanner('Operator authorization required before running paid API processing.');
       return;
@@ -502,9 +523,21 @@ export default function BulkProcessor() {
           const freshFingerprints = new Map<string, string>();
           for (const sheetName of selectedSheets) {
             const info = sheetInfos.find((s) => s.name === sheetName);
-            if (!info) continue;
-            const { values, formulas } = readXlsxSheet(archive, info.part);
-            const freshPlan = scanDistrictSheet(sheetName, values, formulas);
+            if (!info || !info.values || !info.formulas) continue;
+            const freshPlan =
+              info.analysis?.mode === 'A2C_DISTRICT'
+                ? scanDistrictSheet(sheetName, info.values, info.formulas, {
+                    allowPartialSchema: true,
+                    allowTextSearchFallback: true,
+                    workbookId: workbookHash,
+                  })
+                : scanWithManualMapping(
+                    sheetName,
+                    info.values,
+                    info.formulas,
+                    manualMappings[sheetName] || info.analysis!.suggestedMapping,
+                    { workbookId: workbookHash }
+                  );
             for (const fe of freshPlan.entries) {
               freshFingerprints.set(fe.id, fe.fingerprint);
             }
@@ -572,7 +605,7 @@ export default function BulkProcessor() {
   };
 
   const handleDownloadUpdatedWorkbook = () => {
-    if (!archive || entries.length === 0) return;
+    if (entries.length === 0) return;
     setErrorBanner(null);
 
     try {
@@ -591,12 +624,31 @@ export default function BulkProcessor() {
 
       for (const sheetName of selectedSheets) {
         const info = sheetInfos.find((s) => s.name === sheetName);
-        if (!info) continue;
+        if (!info || !info.values || !info.formulas) continue;
 
-        const { values, formulas } = readXlsxSheet(archive, info.part);
-        const freshPlan = scanDistrictSheet(sheetName, values, formulas);
+        const freshPlan =
+          info.analysis?.mode === 'A2C_DISTRICT'
+            ? scanDistrictSheet(sheetName, info.values, info.formulas, {
+                allowPartialSchema: true,
+                allowTextSearchFallback: true,
+                workbookId: workbookHash,
+              })
+            : scanWithManualMapping(
+                sheetName,
+                info.values,
+                info.formulas,
+                manualMappings[sheetName] || info.analysis!.suggestedMapping,
+                { workbookId: workbookHash }
+              );
         const freshById = new Map(freshPlan.entries.map((fe) => [fe.id, fe]));
         const patches: Record<string, CellPatchValue> = {};
+
+        const headerAdds = newHeaderCellsByPart[info.part];
+        if (headerAdds) {
+          for (const [hA1, hTitle] of Object.entries(headerAdds)) {
+            patches[hA1] = { value: hTitle, isHeader: true };
+          }
+        }
 
         for (const e of nextEntries) {
           if (e.sheet !== sheetName) continue;
@@ -633,7 +685,29 @@ export default function BulkProcessor() {
         }
       }
 
-      const outBytes = buildPatchedWorkbook(archive, patchesByPart);
+      let outBytes: Uint8Array;
+      if (archive && fileFormat === 'xlsx') {
+        outBytes = buildPatchedWorkbook(archive, patchesByPart);
+      } else {
+        // Export .xls / .csv uploads as a clean .xlsx workbook via SheetJS
+        const wb = XLSX.utils.book_new();
+        for (const info of sheetInfos) {
+          const grid = (info.values || []).map((r) => [...r]);
+          const patches = patchesByPart[info.part] || {};
+          for (const [a1, val] of Object.entries(patches)) {
+            const decoded = XLSX.utils.decode_cell(a1);
+            while (grid.length <= decoded.r) grid.push([]);
+            while (grid[decoded.r].length <= decoded.c) grid[decoded.r].push('');
+            grid[decoded.r][decoded.c] =
+              typeof val === 'object' ? val.value : String(val);
+          }
+          const ws = XLSX.utils.aoa_to_sheet(grid);
+          XLSX.utils.book_append_sheet(wb, ws, info.name.slice(0, 31));
+        }
+        const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as ArrayBuffer;
+        outBytes = new Uint8Array(buf);
+      }
+
       setEntries(nextEntries);
       saveCheckpoint(workbookHash, selectedSheets, nextEntries);
 
@@ -644,7 +718,7 @@ export default function BulkProcessor() {
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
-      const baseName = (fileName || 'Districts').replace(/\.xlsx$/i, '');
+      const baseName = (fileName || 'Districts').replace(/\.(xlsx|xls|csv)$/i, '');
       a.href = url;
       a.download = `${baseName}_DIGIPIN_${Date.now()}.xlsx`;
       a.click();
@@ -804,9 +878,14 @@ export default function BulkProcessor() {
         </div>
       )}
 
-      {/* STRICT DISTRICT WORKBOOK MODE */}
-      {mode === 'strict' && archive && (
+      {/* STRICT / UNIVERSAL WORKBOOK MODE */}
+      {mode === 'strict' && sheetInfos.length > 0 && (
         <div className="space-y-4">
+          {formatNotice && (
+            <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+              {formatNotice}
+            </div>
+          )}
           {/* District Selection */}
           <div className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5">
             <div className="flex items-center justify-between">
@@ -853,6 +932,159 @@ export default function BulkProcessor() {
                 );
               })}
             </div>
+
+            {/* Manual Column Mapping Panel when any selected sheet needs manual mapping */}
+            {selectedSheets.some(
+              (sName) =>
+                sheetInfos.find((i) => i.name === sName)?.analysis?.mode === 'MANUAL_MAPPING_REQUIRED'
+            ) && (
+              <div className="p-3 bg-white border border-amber-300 rounded-xl space-y-2.5 text-xs">
+                <div className="font-bold text-amber-900">
+                  Manual Column Mapping (Non-Standard Format Detected)
+                </div>
+                {selectedSheets.map((sName) => {
+                  const info = sheetInfos.find((i) => i.name === sName);
+                  if (!info?.analysis || info.analysis.mode !== 'MANUAL_MAPPING_REQUIRED') return null;
+                  const m = manualMappings[sName] || info.analysis.suggestedMapping;
+                  const cols = info.analysis.columns;
+                  const updateMap = (patch: Partial<ManualColumnMapping>) => {
+                    setManualMappings((prev) => ({
+                      ...prev,
+                      [sName]: { ...m, ...patch },
+                    }));
+                    setDryRunComplete(false);
+                  };
+                  return (
+                    <div key={sName} className="space-y-2 pt-1 border-t border-amber-100">
+                      <div className="font-semibold text-slate-800">
+                        Sheet: {sName} (Header Row {m.headerRowIndex + 1})
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">Place Name *</span>
+                          <select
+                            value={m.nameCol}
+                            onChange={(e) => updateMap({ nameCol: Number(e.target.value) })}
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">Address</span>
+                          <select
+                            value={m.addressCol ?? ''}
+                            onChange={(e) =>
+                              updateMap({
+                                addressCol: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            <option value="">(None)</option>
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">Google Maps Link</span>
+                          <select
+                            value={m.linkCol ?? ''}
+                            onChange={(e) =>
+                              updateMap({
+                                linkCol: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            <option value="">(Create if missing)</option>
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">Latitude Dest</span>
+                          <select
+                            value={m.latCol ?? ''}
+                            onChange={(e) =>
+                              updateMap({
+                                latCol: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            <option value="">(Create new column)</option>
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">Longitude Dest</span>
+                          <select
+                            value={m.lonCol ?? ''}
+                            onChange={(e) =>
+                              updateMap({
+                                lonCol: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            <option value="">(Create new column)</option>
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label className="block">
+                          <span className="text-[10px] font-bold text-slate-600 block">DIGIPIN Dest</span>
+                          <select
+                            value={m.digipinCol ?? ''}
+                            onChange={(e) =>
+                              updateMap({
+                                digipinCol: e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                            className="w-full border border-slate-300 rounded-lg px-2 py-1 text-[11px]"
+                          >
+                            <option value="">(Create new column)</option>
+                            {cols.map((c) => (
+                              <option key={c.index} value={c.index}>
+                                {c.letter}: {c.header}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                      <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(m.createMissingOutputCols)}
+                          onChange={(e) => updateMap({ createMissingOutputCols: e.target.checked })}
+                        />
+                        <span>
+                          Approve creating missing output columns (Latitude, Longitude, DIGIPIN, Google Maps Link) in exported copy
+                        </span>
+                      </label>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             <button
               type="button"

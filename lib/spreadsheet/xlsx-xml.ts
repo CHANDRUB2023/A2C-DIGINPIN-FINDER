@@ -221,6 +221,7 @@ export type CellPatchObject = {
   value: string;
   allowOverwrite?: boolean;
   isUrl?: boolean;
+  isHeader?: boolean;
 };
 
 export type CellPatchValue = string | number | CellPatchObject;

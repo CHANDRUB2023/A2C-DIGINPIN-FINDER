@@ -6,6 +6,7 @@ import {
 } from './schema-validator';
 import {
   scanDistrictSheet,
+  scanWithManualMapping,
   buildPlaceJobs,
   summarizeEntries,
   runIntegrityAudit,
@@ -13,6 +14,7 @@ import {
   generateIntegrityAuditCsv,
   generateLinkAuditCsv,
 } from './strict-sheet';
+import { analyzeWorksheetUniversally } from './universal-detector';
 import { resolvePlace } from '../geocoding/strict-place';
 import { generateDigipin } from '../digipin/digipin';
 import { parseXlsxArchive, buildPatchedWorkbook, readXlsxSheet } from './xlsx-xml';
@@ -323,5 +325,55 @@ describe('Google Maps link verification & auto-correction', () => {
     const csv = generateLinkAuditCsv(plan.entries);
     expect(csv).toContain('Target Cell Address');
     expect(csv).toContain('H4');
+  });
+});
+
+describe('Universal file compatibility & manual column mapping', () => {
+  it('auto-detects simple Name + Address + Lat/Lon/DIGIPIN table in any column order', () => {
+    const simpleGrid = [
+      ['Notes', 'DIGIPIN', 'Place Name', 'Longitude', 'Full Address', 'Latitude'],
+      ['Row 1', '', 'MSV Mahal', '', 'Main Road, Ramanathapuram 623501', ''],
+      ['Row 2', '', 'District Hospital', '', 'Hospital Rd, Ramanathapuram 623501', ''],
+    ];
+
+    const analysis = analyzeWorksheetUniversally('Sample_10_Locations', simpleGrid);
+    expect(analysis.mode).toBe('GENERAL_AUTO');
+    expect(analysis.suggestedMapping.nameCol).toBe(2);
+    expect(analysis.suggestedMapping.addressCol).toBe(4);
+    expect(analysis.suggestedMapping.latCol).toBe(5);
+    expect(analysis.suggestedMapping.lonCol).toBe(3);
+    expect(analysis.suggestedMapping.digipinCol).toBe(1);
+
+    const plan = scanWithManualMapping('Sample_10_Locations', simpleGrid, [], analysis.suggestedMapping);
+    expect(plan.entries).toHaveLength(2);
+    expect(plan.entries[0].latA1).toBe('F2');
+    expect(plan.entries[0].lonA1).toBe('D2');
+    expect(plan.entries[0].a1).toBe('B2');
+  });
+
+  it('requests manual mapping when output columns are missing and creates them when approved', () => {
+    const noOutputsGrid = [
+      ['Venue Name', 'Address'],
+      ['MSV Mahal', 'Ramanathapuram 623501'],
+    ];
+
+    const analysis = analyzeWorksheetUniversally('CustomSheet', noOutputsGrid);
+    expect(analysis.mode).toBe('MANUAL_MAPPING_REQUIRED');
+    expect(analysis.missingOutputColumns).toEqual(['lat', 'lon', 'digipin', 'link']);
+
+    const plan = scanWithManualMapping('CustomSheet', noOutputsGrid, [], {
+      ...analysis.suggestedMapping,
+      createMissingOutputCols: true,
+    });
+    expect(plan.newHeaderCells).toEqual({
+      C1: 'Latitude',
+      D1: 'Longitude',
+      E1: 'DIGIPIN',
+      F1: 'Google Maps Link',
+    });
+    expect(plan.entries[0].latA1).toBe('C2');
+    expect(plan.entries[0].lonA1).toBe('D2');
+    expect(plan.entries[0].a1).toBe('E2');
+    expect(plan.entries[0].linkA1).toBe('F2');
   });
 });

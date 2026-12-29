@@ -14,6 +14,7 @@ import {
   validateWorksheetSchema,
   type SchemaValidationResult,
 } from './schema-validator';
+import type { ManualColumnMapping } from './universal-detector';
 
 export type CellStatus =
   | 'PENDING'
@@ -92,6 +93,7 @@ export interface SheetScanPlan {
   layout: SheetLayout;
   schemaValidation?: SchemaValidationResult;
   manifest?: ManifestEntry[];
+  newHeaderCells?: Record<string, string>;
   entries: SheetEntry[];
   orphanRows: number[];
   blankRows: number[];
@@ -522,6 +524,223 @@ export function scanDistrictSheet(
   }
 
   return { sheet, layout, schemaValidation, manifest, entries, orphanRows, blankRows };
+}
+
+export function scanWithManualMapping(
+  sheet: string,
+  values: string[][],
+  formulas: string[][] = [],
+  mapping: ManualColumnMapping,
+  options: { workbookId?: string } = {}
+): SheetScanPlan {
+  const maxExistingCol = values.reduce((m, r) => Math.max(m, r ? r.length : 0), 0);
+  let nextCol = maxExistingCol;
+  const newHeaderCells: Record<string, string> = {};
+  const headerRowNum = mapping.headerRowIndex + 1;
+
+  const allocCol = (explicit: number | undefined, title: string): number => {
+    if (explicit !== undefined) return explicit;
+    if (!mapping.createMissingOutputCols) {
+      throw new Error(`Missing ${title} destination column; enable column creation or select a column.`);
+    }
+    const idx = nextCol++;
+    newHeaderCells[colIndexToLetter(idx) + headerRowNum] = title;
+    return idx;
+  };
+
+  const latCol = allocCol(mapping.latCol, 'Latitude');
+  const lonCol = allocCol(mapping.lonCol, 'Longitude');
+  const digipinCol = allocCol(mapping.digipinCol, 'DIGIPIN');
+  const linkCol = mapping.linkCol !== undefined ? mapping.linkCol : mapping.createMissingOutputCols ? allocCol(undefined, 'Google Maps Link') : -1;
+
+  const layout: SheetLayout = {
+    headerRow: headerRowNum,
+    dataStart: mapping.headerRowIndex + 1,
+    groups: [
+      {
+        category: 'VENUE',
+        name: mapping.nameCol,
+        address: mapping.addressCol,
+        link: linkCol,
+        pin: mapping.pincodeCol,
+        latCol,
+        lonCol,
+        target: digipinCol,
+      },
+    ],
+  };
+
+  const entries: SheetEntry[] = [];
+  const manifest: ManifestEntry[] = [];
+  const orphanRows: number[] = [];
+  const blankRows: number[] = [];
+  const workbookId = options.workbookId || 'workbook';
+
+  for (let r = layout.dataStart; r < values.length; r++) {
+    const row = values[r] || [];
+    const frow = formulas[r] || [];
+    if (!row.some((v) => clean(v) !== '') && !frow.some((v) => clean(v) !== '')) {
+      blankRows.push(r + 1);
+      continue;
+    }
+
+    const name = clean(cellAt(values, r, mapping.nameCol));
+    const address = mapping.addressCol !== undefined ? clean(cellAt(values, r, mapping.addressCol)) : '';
+    const link = linkCol >= 0 ? clean(cellAt(values, r, linkCol)) : '';
+    const linkFormula = linkCol >= 0 ? clean(cellAt(formulas, r, linkCol)) : '';
+    const existing = clean(cellAt(values, r, digipinCol));
+    const targetFormula = clean(cellAt(formulas, r, digipinCol));
+    const latStr = clean(cellAt(values, r, latCol));
+    const latFormula = clean(cellAt(formulas, r, latCol));
+    const lonStr = clean(cellAt(values, r, lonCol));
+    const lonFormula = clean(cellAt(formulas, r, lonCol));
+    const explicitPin = mapping.pincodeCol !== undefined ? clean(cellAt(values, r, mapping.pincodeCol)) : '';
+
+    const expectedText = [name, address, explicitPin].filter(present).join(', ');
+    const pins = [...new Set(expectedText.match(/\b\d{6}\b/g) || [])];
+    const pincode = /^\d{6}$/.test(explicitPin)
+      ? explicitPin
+      : pins.length === 1
+        ? pins[0]
+        : undefined;
+    const pid = extractPlaceId(link, linkFormula);
+    const latA1 = colIndexToLetter(latCol) + (r + 1);
+    const lonA1 = colIndexToLetter(lonCol) + (r + 1);
+    const linkA1 = linkCol >= 0 ? colIndexToLetter(linkCol) + (r + 1) : '';
+    const a1 = colIndexToLetter(digipinCol) + (r + 1);
+    const id = `${sheet}!${a1}`;
+    const linkHasFormula = linkFormula.trim().startsWith('=');
+    const originalLink = link || (linkFormula && !linkHasFormula ? linkFormula.trim() : '');
+
+    const fingerprint = JSON.stringify([
+      'VENUE',
+      name,
+      address,
+      link,
+      linkFormula,
+      explicitPin,
+      latStr,
+      latFormula,
+      lonStr,
+      lonFormula,
+      existing,
+      targetFormula,
+    ]);
+
+    const hasAnyFormula = Boolean(targetFormula || latFormula || lonFormula);
+    const hasLat = latStr !== '';
+    const hasLon = lonStr !== '';
+    const hasPin = existing !== '';
+    const coordsValid =
+      hasLat &&
+      hasLon &&
+      Number.isFinite(Number(latStr)) &&
+      Number.isFinite(Number(lonStr));
+
+    let status: CellStatus = 'PENDING';
+    let reason = '';
+    let needsLat = !hasLat;
+    let needsLon = !hasLon;
+    let needsDigipin = !hasPin;
+    let lookupKey: string | undefined;
+
+    if (hasAnyFormula) {
+      status = 'EXISTING_FORMULA';
+      reason = 'Target Lat/Lon/DIGIPIN contains a formula; preserved';
+      needsLat = false;
+      needsLon = false;
+      needsDigipin = false;
+    } else if (hasLat && hasLon && hasPin) {
+      status = coordsValid && isValidRawDigipin(existing) ? 'EXISTING_UNVALIDATED' : 'EXISTING_INVALID';
+      reason = 'Existing Lat/Lon/DIGIPIN preserved; no overwrite';
+      needsLat = false;
+      needsLon = false;
+      needsDigipin = false;
+    } else if (!hasLat && !hasLon && hasPin && !isValidRawDigipin(existing)) {
+      status = 'EXISTING_INVALID';
+      reason = 'Existing DIGIPIN format is invalid; manual review';
+      needsLat = false;
+      needsLon = false;
+      needsDigipin = false;
+    } else if (![name, address, link, linkFormula, latStr, lonStr].some(present)) {
+      status = 'MISSING_LOCATION';
+      reason = 'No source location in this row';
+    } else if (hasLat !== hasLon || (hasLat && !coordsValid)) {
+      status = 'REVIEW_REQUIRED';
+      reason = 'Incomplete or invalid source coordinates';
+    } else if (!pid && !expectedText) {
+      status = 'REVIEW_REQUIRED';
+      reason = 'Missing usable Place ID or source name';
+    } else if (!pid && expectedText) {
+      lookupKey = `TEXT:${expectedText.toLowerCase()}`;
+      status = 'PENDING';
+      reason = 'Queued for Place Name + Address verification';
+    } else if (pins.length > 1 || (pincode && pins.length > 0 && !pins.includes(pincode))) {
+      status = 'REVIEW_REQUIRED';
+      reason = 'Conflicting or multiple source pincodes';
+    }
+
+    entries.push({
+      id,
+      sheet,
+      row: r + 1,
+      column: digipinCol + 1,
+      latCol: latCol + 1,
+      lonCol: lonCol + 1,
+      latA1,
+      lonA1,
+      linkA1,
+      a1,
+      category: 'VENUE',
+      placeName: name,
+      address,
+      placeId: pid,
+      ...(lookupKey ? { lookupKey } : {}),
+      expectedText,
+      pincode,
+      ...(coordsValid ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
+      ...(hasPin ? { existingDigipin: existing } : {}),
+      originalLink,
+      linkHasFormula,
+      needsLat,
+      needsLon,
+      needsDigipin,
+      needsLink: linkCol >= 0 && !originalLink && !linkHasFormula,
+      status,
+      reason,
+      attempts: 0,
+      fingerprint,
+    });
+
+    manifest.push({
+      workbookId,
+      worksheetId: sheet,
+      row: r + 1,
+      category: 'VENUE',
+      nameCell: colIndexToLetter(mapping.nameCol) + (r + 1),
+      addressCell: mapping.addressCol !== undefined ? colIndexToLetter(mapping.addressCol) + (r + 1) : '',
+      mapsUrlCell: linkA1,
+      placeId: pid,
+      latCell: latA1,
+      lonCell: lonA1,
+      digipinCell: a1,
+      originalLat: latStr,
+      originalLon: lonStr,
+      originalDigipin: existing,
+      mappingStatus: 'MAPPED_SAFELY',
+    });
+  }
+
+  return {
+    sheet,
+    layout,
+    schemaValidation: validateWorksheetSchema(sheet, values),
+    manifest,
+    ...(Object.keys(newHeaderCells).length > 0 ? { newHeaderCells } : {}),
+    entries,
+    orphanRows,
+    blankRows,
+  };
 }
 
 export function buildPlaceJobs(
