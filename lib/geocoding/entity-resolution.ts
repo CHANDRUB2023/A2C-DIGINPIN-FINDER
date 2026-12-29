@@ -26,6 +26,8 @@ export interface EntitySourceRef {
   state?: string;
   lat?: number;
   lon?: number;
+  biasLat?: number;
+  biasLon?: number;
   originalPlaceId?: string;
   urlQueryText?: string;
 }
@@ -271,6 +273,32 @@ function getComponent(place: EntityPlace, type: string) {
     : undefined;
 }
 
+const BUSINESS_NOISE_TOKENS = new Set([
+  'shop', 'store', 'stores', 'center', 'centre', 'station', 'bunk', 'petrol', 'ev', 'charging',
+  'flower', 'flowers', 'bouquet', 'florist', 'hotel', 'lodge', 'resort', 'apartment', 'apartments',
+  'restaurant', 'veg', 'non', 'bar', 'resto', 'cafe', 'coffee', 'hospital', 'medical', 'pharmacy',
+  'clinic', 'salon', 'beauty', 'parlour', 'parlor', 'jewellery', 'jewelry', 'mall', 'cloth', 'gift',
+  'temple', 'church', 'mosque', 'police', 'fire', 'bus', 'stand', 'busstand', 'mahal', 'hall',
+  'sri', 'shri', 'new', 'the', 'and', 'of', 'in', 'at', 'for', 'a', 'an',
+]);
+
+export function extractDistinctiveTokens(name: string): string[] {
+  return transliteratePhonetic(name)
+    .split(' ')
+    .filter((t) => t.length >= 3 && !BUSINESS_NOISE_TOKENS.has(t) && !GENERIC_TOKENS.has(t));
+}
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371;
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
 export const CALIBRATED_MIN_SCORE = 62;
 export const CALIBRATED_MIN_SEPARATION = 12;
 
@@ -320,20 +348,23 @@ export function rankAndDisambiguateCandidates(
       continue;
     }
 
-    const pin = getComponent(place, 'postal_code')?.longText || getComponent(place, 'postal_code')?.shortText;
-    let pincodeConfirmed: boolean | null = null;
-    if (ref.pincode) {
-      if (pin && pin !== ref.pincode) {
-        rejectionReasons.push(`Pincode conflict (${pin} != ${ref.pincode})`);
-        continue;
-      }
-      if (pin === ref.pincode) pincodeConfirmed = true;
-    }
-
-    // Name similarity (up to 40 pts)
     const dispName = typeof place.displayName?.text === 'string' ? place.displayName.text : '';
     const normDisp = normalizeUnicodeText(dispName);
     const phonDisp = transliteratePhonetic(dispName);
+
+    // Mandatory distinctive business identity check: prevent brand substitutions (e.g. Tata Power vs Zeon, Lakshmi vs Murugan)
+    const srcDistinct = extractDistinctiveTokens(sourceNameRaw);
+    const candDistinct = new Set(extractDistinctiveTokens(dispName));
+    if (srcDistinct.length > 0 && candDistinct.size > 0) {
+      const hasDistinctiveMatch = srcDistinct.some(
+        (st) => candDistinct.has(st) || [...candDistinct].some((ct) => jaroWinkler(st, ct) >= 0.88)
+      );
+      if (!hasDistinctiveMatch) {
+        rejectionReasons.push(`Distinctive business identity mismatch (${sourceNameRaw} vs ${dispName})`);
+        continue;
+      }
+    }
+
     const jw = Math.max(jaroWinkler(normDisp, normSourceName), jaroWinkler(phonDisp, phonSourceName));
     const tok = Math.max(tokenOverlapScore(normDisp, normFullSource), tokenOverlapScore(phonDisp, transliteratePhonetic(normFullSource)));
     const exactSub =
@@ -362,11 +393,43 @@ export function rankAndDisambiguateCandidates(
     let addrOverlap = 0;
     for (const t of srcAddrTokens) if (candAddrTokens.has(t)) addrOverlap++;
 
-    if (!pincodeConfirmed && addrOverlap === 0) {
+    // Intelligent Pincode Conflict Resolution:
+    // Allow adjacent-pincode variance in the same 3-digit postal region ONLY when strong independent evidence confirms the same business.
+    const pin = getComponent(place, 'postal_code')?.longText || getComponent(place, 'postal_code')?.shortText;
+    let pincodeConfirmed: boolean | null = null;
+    let pincodeVarianceResolved = false;
+    if (ref.pincode && pin) {
+      if (pin === ref.pincode) {
+        pincodeConfirmed = true;
+      } else {
+        const samePostalRegion = pin.slice(0, 3) === ref.pincode.slice(0, 3);
+        const strongIndependentEvidence = nameRatio >= 0.88 && addrOverlap >= 2;
+        if (samePostalRegion && strongIndependentEvidence) {
+          pincodeVarianceResolved = true;
+        } else {
+          rejectionReasons.push(`Pincode conflict (${pin} != ${ref.pincode})`);
+          continue;
+        }
+      }
+    }
+
+    if (!pincodeConfirmed && !pincodeVarianceResolved && addrOverlap === 0) {
       rejectionReasons.push('Insufficient independent address/pincode evidence');
       continue;
     }
     const addressScore = Math.min(25, addrOverlap * 10);
+
+    // Geographic proximity check when bias center is available
+    let proximityScore = 0;
+    if (ref.biasLat !== undefined && ref.biasLon !== undefined) {
+      const distKm = haversineKm(ref.biasLat, ref.biasLon, lat, lon);
+      if (distKm > 60) {
+        rejectionReasons.push(`Geographic distance too far (${Math.round(distKm)} km)`);
+        continue;
+      }
+      if (distKm <= 10) proximityScore = 8;
+      else if (distKm <= 25) proximityScore = 4;
+    }
 
     // Pincode confirmation (20 pts)
     const pincodeScore = pincodeConfirmed ? 20 : 0;
@@ -381,7 +444,7 @@ export function rankAndDisambiguateCandidates(
     // Read-only Place ID / URL evidence (5 pts)
     const urlScore = ref.originalPlaceId && place.id === ref.originalPlaceId ? 5 : 0;
 
-    const score = nameScore + addressScore + pincodeScore + categoryScore + urlScore;
+    const score = nameScore + addressScore + pincodeScore + categoryScore + urlScore + proximityScore;
     ranked.push({
       place,
       score,
@@ -392,8 +455,9 @@ export function rankAndDisambiguateCandidates(
       reasons: [
         `name=${nameScore}/40`,
         `addr=${addressScore}/25`,
-        `pin=${pincodeScore}/20`,
+        `pin=${pincodeScore}/20${pincodeVarianceResolved ? '(variance-resolved)' : ''}`,
         `cat=${categoryScore}/10`,
+        ...(proximityScore ? [`prox=${proximityScore}/8`] : []),
       ],
     });
   }

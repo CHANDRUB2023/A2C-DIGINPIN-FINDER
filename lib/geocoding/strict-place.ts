@@ -9,6 +9,7 @@
 import {
   rankAndDisambiguateCandidates,
   mergeDuplicateCandidates,
+  transliteratePhonetic,
 } from './entity-resolution.ts';
 
 function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
@@ -33,6 +34,8 @@ export type Reference = {
   state?: string;
   lat?: number;
   lon?: number;
+  biasLat?: number;
+  biasLon?: number;
   originalUrl?: string;
   urlQueryText?: string;
 };
@@ -284,7 +287,7 @@ export function splitCombinedNameAndAddress(
   };
 }
 
-export function buildDeduplicatedQueries(ref: Reference, maxPasses = 4): string[] {
+export function buildDeduplicatedQueries(ref: Reference, maxPasses = 5): string[] {
   const { placeName, address } = splitCombinedNameAndAddress(
     ref.expectedText,
     ref.placeName,
@@ -306,10 +309,10 @@ export function buildDeduplicatedQueries(ref: Reference, maxPasses = 4): string[
     return out.join(', ');
   };
 
-  // Pass 1: Exact deduplicated placeName + address + pincode
+  // Pass 1: Exact Identity Search (placeName + full address + pincode)
   const q1 = dedupeSegments([placeName, address, ref.pincode]);
 
-  // Pass 2: Cleaned address (strip Near/Opp/Behind/No. landmark prefixes) + district/pincode
+  // Pass 2: Locality-Based Search (strip Near/Opp/Behind/No. landmark prefixes)
   const cleanedAddress = address
     .split(',')
     .map((s) => s.trim())
@@ -317,7 +320,7 @@ export function buildDeduplicatedQueries(ref: Reference, maxPasses = 4): string[
     .join(', ');
   const q2 = dedupeSegments([placeName, cleanedAddress, ref.district, ref.pincode]);
 
-  // Pass 3: Category-enriched query (e.g. "Sri Murugan, FLOWER SHOP, Ramanathapuram")
+  // Pass 3: Category / Geographic-Biased Search
   const normCat = ref.category ? normalizeLocationText(ref.category) : '';
   const normName = normalizeLocationText(placeName);
   const useCategory =
@@ -325,14 +328,24 @@ export function buildDeduplicatedQueries(ref: Reference, maxPasses = 4): string[
   const localityTail = cleanedAddress.split(',').slice(-2).join(', ');
   const q3 = useCategory
     ? dedupeSegments([placeName, ref.category, localityTail || ref.district, ref.pincode])
-    : '';
+    : dedupeSegments([placeName, localityTail || ref.district]);
 
-  // Pass 4: Read-only URL query text + district/pincode
+  // Pass 4: Existing Maps Query Search (read-only decoded URL query)
   const q4 = ref.urlQueryText
     ? dedupeSegments([ref.urlQueryText, ref.district, ref.pincode])
     : '';
 
-  return [...new Set([q1, q2, q3, q4].filter((q) => q.length >= 3))].slice(0, Math.max(1, maxPasses));
+  // Pass 5: Intelligent Name Variation Search (phonetic/transliterated variant + locality)
+  const phonName = transliteratePhonetic(placeName);
+  const q5 =
+    phonName && phonName !== normName
+      ? dedupeSegments([phonName, localityTail || ref.district, ref.pincode])
+      : '';
+
+  return [...new Set([q1, q2, q3, q4, q5].filter((q) => q.length >= 3))].slice(
+    0,
+    Math.max(1, maxPasses)
+  );
 }
 
 function validatePlaceForRef(
@@ -642,12 +655,19 @@ export async function resolvePlace(
     return p1Results;
   }
 
-  // Priority 2: Place Name + Full Address Search (bounded multi-pass + entity disambiguation)
+  // Priority 2: Place Name + Full Address Search (bounded 5-pass + entity disambiguation)
   const primaryRef = job.refs[0];
-  const queries = buildDeduplicatedQueries(primaryRef, options.maxSearchPasses ?? 4);
+  const queries = buildDeduplicatedQueries(primaryRef, options.maxSearchPasses ?? 5);
   let lastTransientError: Result[] | null = null;
   let accumulatedCandidates: Place[] = [];
   let lastOutcomeReason = 'No text search candidate passed entity disambiguation';
+
+  const biasLat = primaryRef.biasLat ?? primaryRef.lat;
+  const biasLon = primaryRef.biasLon ?? primaryRef.lon;
+  const locationBias =
+    typeof biasLat === 'number' && typeof biasLon === 'number' && Number.isFinite(biasLat) && Number.isFinite(biasLon)
+      ? { circle: { center: { latitude: biasLat, longitude: biasLon }, radius: 15000.0 } }
+      : undefined;
 
   const coordValidator =
     primaryRef.lat !== undefined && primaryRef.lon !== undefined
@@ -674,6 +694,7 @@ export async function resolvePlace(
           textQuery: queryText,
           regionCode: 'IN',
           pageSize: 5,
+          ...(locationBias ? { locationBias } : {}),
         }),
         cache: 'no-store',
         signal: AbortSignal.timeout(8000),

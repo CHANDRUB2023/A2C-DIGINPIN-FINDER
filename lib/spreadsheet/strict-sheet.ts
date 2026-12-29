@@ -769,6 +769,18 @@ export function buildPlaceJobs(
     ...entries.filter((e) => e.category !== 'VENUE'),
   ];
 
+  // Index verified/known VENUE coordinates by (sheet + row) as a search-bias hint for facilities in the same row
+  const venueBiasByRow = new Map<string, { lat: number; lon: number }>();
+  for (const e of entries) {
+    if (e.category === 'VENUE') {
+      const bLat = e.verifiedLat ?? e.lat;
+      const bLon = e.verifiedLon ?? e.lon;
+      if (typeof bLat === 'number' && typeof bLon === 'number') {
+        venueBiasByRow.set(`${e.sheet}:${e.row}`, { lat: bLat, lon: bLon });
+      }
+    }
+  }
+
   for (const e of ordered) {
     if (!allowed.has(e.status)) continue;
     const key = e.placeId || e.lookupKey;
@@ -779,6 +791,7 @@ export function buildPlaceJobs(
       job = e.placeId ? { placeId: e.placeId, refs: [] } : { lookupKey: key, refs: [] };
       byKey.set(key, job);
     }
+    const bias = e.category !== 'VENUE' ? venueBiasByRow.get(`${e.sheet}:${e.row}`) : undefined;
     const ref: Reference = {
       id: e.id,
       expectedText: e.expectedText,
@@ -787,6 +800,7 @@ export function buildPlaceJobs(
       ...(e.category && e.category !== 'VENUE' ? { category: e.category } : {}),
       ...(e.pincode ? { pincode: e.pincode } : {}),
       ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
+      ...(bias ? { biasLat: bias.lat, biasLon: bias.lon } : {}),
       ...(e.originalLink ? { originalUrl: e.originalLink } : {}),
       ...(e.urlQueryText ? { urlQueryText: e.urlQueryText } : {}),
     };

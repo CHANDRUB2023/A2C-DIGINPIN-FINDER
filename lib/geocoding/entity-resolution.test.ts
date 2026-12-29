@@ -175,4 +175,128 @@ describe('Entity Resolution Engine (calibrated fixtures & mandatory rejections)'
     expect(verifiedCount).toBeGreaterThan(190);
     expect(apiCalls).toBeLessThanOrEqual(241 * 2);
   });
+
+  it('prevents brand substitutions (Tata Power vs Zeon, Sri Lakshmi vs Murugan)', () => {
+    const zeon = {
+      id: 'ChIJ_ZEON',
+      displayName: { text: 'Zeon Charging Station' },
+      formattedAddress: 'Main Road, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.364, longitude: 78.839 },
+      types: ['electric_vehicle_charging_station'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+    const evOutcome = rankAndDisambiguateCandidates([zeon], {
+      expectedText: 'Tata Power, Main Road, Ramanathapuram 623501',
+      placeName: 'Tata Power',
+      category: 'EV STATION',
+      pincode: '623501',
+      biasLat: 9.364,
+      biasLon: 78.839,
+    });
+    expect(evOutcome.decision).toBe('REJECTED');
+    expect(evOutcome.reason).toMatch(/Distinctive business identity mismatch/);
+
+    const murugan = {
+      id: 'ChIJ_MURUGAN',
+      displayName: { text: 'Murugan Flower Shop' },
+      formattedAddress: 'Bazaar Street, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.364, longitude: 78.839 },
+      types: ['florist'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+    const flowerOutcome = rankAndDisambiguateCandidates([murugan], {
+      expectedText: 'Sri Lakshmi Flower Shop, Bazaar Street, Ramanathapuram 623501',
+      placeName: 'Sri Lakshmi Flower Shop',
+      category: 'FLOWER SHOP',
+      pincode: '623501',
+    });
+    expect(flowerOutcome.decision).toBe('REJECTED');
+    expect(flowerOutcome.reason).toMatch(/Distinctive business identity mismatch/);
+  });
+
+  it('resolves adjacent-region pincode variance with strong evidence, but rejects cross-district pincodes', () => {
+    const lakshmiAdjPin = {
+      id: 'ChIJ_LAKSHMI_1',
+      displayName: { text: 'Sri Lakshmi Flower Shop' },
+      formattedAddress: 'Bazaar Street, Ramanathapuram, Tamil Nadu 623504, India',
+      location: { latitude: 9.364, longitude: 78.839 },
+      types: ['florist'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623504' },
+      ],
+    };
+    const resolved = rankAndDisambiguateCandidates([lakshmiAdjPin], {
+      expectedText: 'Sri Lakshmi Flower Shop, Bazaar Street, Ramanathapuram 623501',
+      placeName: 'Sri Lakshmi Flower Shop',
+      category: 'FLOWER SHOP',
+      pincode: '623501',
+    });
+    expect(resolved.decision).toBe('SELECTED');
+    expect(resolved.selected?.reasons.join(' ')).toContain('variance-resolved');
+
+    const crossDistrict = {
+      ...lakshmiAdjPin,
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '600001' },
+      ],
+    };
+    const rejected = rankAndDisambiguateCandidates([crossDistrict], {
+      expectedText: 'Sri Lakshmi Flower Shop, Bazaar Street, Ramanathapuram 623501',
+      placeName: 'Sri Lakshmi Flower Shop',
+      category: 'FLOWER SHOP',
+      pincode: '623501',
+    });
+    expect(rejected.decision).toBe('REJECTED');
+    expect(rejected.reason).toMatch(/Pincode conflict/);
+  });
+
+  it('sends locationBias circle to Google Places Text Search when venue bias coordinates are available', async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const place = {
+      id: 'ChIJ_GEO_1',
+      displayName: { text: 'MSV Mahal' },
+      formattedAddress: 'Main Road, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.363912, longitude: 78.839514 },
+      types: ['event_venue'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+
+    const res = await resolvePlace(
+      {
+        lookupKey: 'TEXT:msv mahal',
+        refs: [
+          {
+            id: 'S!P4',
+            placeName: 'MSV Mahal',
+            address: 'Main Road, Ramanathapuram',
+            expectedText: 'MSV Mahal, Main Road, Ramanathapuram',
+            pincode: '623501',
+            biasLat: 9.364,
+            biasLon: 78.839,
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body || '{}'));
+        return new Response(JSON.stringify({ places: [place] }), { status: 200 });
+      }
+    );
+    expect(res[0].status).toBe('VERIFIED');
+    expect(capturedBody.locationBias).toEqual({
+      circle: { center: { latitude: 9.364, longitude: 78.839 }, radius: 15000.0 },
+    });
+  });
 });
