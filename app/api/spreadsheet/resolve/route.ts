@@ -29,7 +29,11 @@ export async function POST(request: NextRequest) {
   const results: Result[] = [];
   // Small bounded concurrency; transient failures are retried by the client with backoff.
   for (let i = 0; i < jobs.length; i += 3) {
-    const chunk = await Promise.all(jobs.slice(i, i + 3).map(job => resolvePlace(job, key, generateDigipin)));
+    const chunk = await Promise.all(
+      jobs.slice(i, i + 3).map((job) =>
+        resolvePlace(job, key, generateDigipin, fetch, { autoCorrectLinks: true })
+      )
+    );
     results.push(...chunk.flat());
   }
   return reply({ uniquePlaceIds: jobs.length, references: jobs.reduce((n, j) => n + j.refs.length, 0), results });

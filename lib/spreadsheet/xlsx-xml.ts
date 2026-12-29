@@ -217,7 +217,24 @@ export function readXlsxSheet(
   return { values, formulas };
 }
 
-export type CellPatchValue = string | number;
+export type CellPatchObject = {
+  value: string;
+  allowOverwrite?: boolean;
+  isUrl?: boolean;
+};
+
+export type CellPatchValue = string | number | CellPatchObject;
+
+const VERIFIED_MAPS_URL_RE = /^https:\/\/www\.google\.com\/maps\/place\/\?q=place_id:[A-Za-z0-9_%-]{10,255}$/;
+
+function encodeXmlText(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
 
 export function patchSheetXml(
   xmlBytes: Uint8Array,
@@ -231,6 +248,10 @@ export function patchSheetXml(
     if (typeof val === 'number') {
       if (!Number.isFinite(val)) {
         throw new Error(`Invalid numeric coordinate for ${a1}: ${val}`);
+      }
+    } else if (typeof val === 'object') {
+      if (val.isUrl && !VERIFIED_MAPS_URL_RE.test(val.value)) {
+        throw new Error(`Invalid verified Google Maps URL for ${a1}: ${val.value}`);
       }
     } else if (!DIGIPIN_CODE_RE.test(val)) {
       throw new Error(`Invalid output DIGIPIN: ${val}`);
@@ -253,7 +274,8 @@ export function patchSheetXml(
     if (typeof val === 'number') {
       return `<c${cleanAttrs}><v>${val}</v></c>`;
     }
-    return `<c${cleanAttrs} t="inlineStr"><is><t>${val}</t></is></c>`;
+    const strVal = typeof val === 'object' ? val.value : val;
+    return `<c${cleanAttrs} t="inlineStr"><is><t>${encodeXmlText(strVal)}</t></is></c>`;
   };
 
   const rowRe = /<row\b([^>]*?\br="(\d+)"[^>]*?)>([\s\S]*?)<\/row>/g;
@@ -285,10 +307,13 @@ export function patchSheetXml(
       }
 
       if (remaining.has(ref)) {
-        if (cBody.trim() && !/^\s*(?:<v\s*\/>|<v>\s*<\/v>)\s*$/.test(cBody)) {
+        const patchVal = remaining.get(ref)!;
+        const allowOverwrite = typeof patchVal === 'object' && Boolean(patchVal.allowOverwrite);
+        const hasFormula = /<f\b/.test(cBody);
+        if (hasFormula || (!allowOverwrite && cBody.trim() && !/^\s*(?:<v\s*\/>|<v>\s*<\/v>)\s*$/.test(cBody))) {
           throw new Error(`Target is not a physically blank cell: ${ref}`);
         }
-        chunks.push(makePatchedCell(ref, remaining.get(ref)!, cAttrs));
+        chunks.push(makePatchedCell(ref, patchVal, cAttrs));
         remaining.delete(ref);
         written.add(ref);
       } else {
@@ -340,8 +365,11 @@ export function buildPatchedWorkbook(
         if (Math.abs(Number(actual) - expectedVal) > 1e-12) {
           throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedVal}, got ${actual}`);
         }
-      } else if (actual !== expectedVal) {
-        throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedVal}, got ${actual}`);
+      } else {
+        const expectedStr = typeof expectedVal === 'object' ? expectedVal.value : expectedVal;
+        if (actual !== expectedStr) {
+          throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedStr}, got ${actual}`);
+        }
       }
     }
   }

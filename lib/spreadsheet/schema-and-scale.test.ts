@@ -11,7 +11,12 @@ import {
   runIntegrityAudit,
   generateAuditCsv,
   generateIntegrityAuditCsv,
+  generateLinkAuditCsv,
 } from './strict-sheet';
+import { resolvePlace } from '../geocoding/strict-place';
+import { generateDigipin } from '../digipin/digipin';
+import { parseXlsxArchive, buildPatchedWorkbook, readXlsxSheet } from './xlsx-xml';
+import { zipSync } from 'fflate';
 
 function buildCanonicalGrid(rowsCount: number): string[][] {
   const top = Array(201).fill('');
@@ -170,5 +175,153 @@ describe('Large-scale workbook processing (10, 50, 500, 1000 rows) & integrity a
     const plan = scanDistrictSheet('SecTest', grid);
     const csv = generateAuditCsv(plan.entries);
     expect(csv).toContain("'=CMD");
+  });
+});
+
+describe('Google Maps link verification & auto-correction', () => {
+  it('retains LINK_VERIFIED for valid Place ID and auto-corrects 404/wrong Place ID to LINK_CORRECTED', async () => {
+    const correctPlace = {
+      id: 'ChIJ_CORRECT_123',
+      displayName: { text: 'MSV Mahal' },
+      formattedAddress: '12 Main Road, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.363912, longitude: 78.839514 },
+      types: ['event_venue'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+
+    const wrongPlace = {
+      id: 'ChIJ_WRONG_999',
+      displayName: { text: 'Unrelated Bakery' },
+      formattedAddress: 'Chennai, Tamil Nadu 600001, India',
+      location: { latitude: 13.0827, longitude: 80.2707 },
+      types: ['bakery'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '600001' },
+      ],
+    };
+
+    // 1. Valid Place ID -> LINK_VERIFIED
+    const verified = await resolvePlace(
+      {
+        placeId: 'ChIJ_CORRECT_123',
+        refs: [
+          {
+            id: 'S!P4',
+            expectedText: 'MSV Mahal, Main Road, Ramanathapuram 623501',
+            pincode: '623501',
+            originalUrl: 'https://www.google.com/maps/place/?q=place_id:ChIJ_CORRECT_123',
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async () => new Response(JSON.stringify(correctPlace), { status: 200 }),
+      { autoCorrectLinks: true }
+    );
+    expect(verified[0].status).toBe('VERIFIED');
+    expect(verified[0].linkStatus).toBe('LINK_VERIFIED');
+    expect(verified[0].verifiedMapsUrl).toBe('https://www.google.com/maps/place/?q=place_id:ChIJ_CORRECT_123');
+
+    // 2. Wrong Place ID pointing to unrelated place -> auto-corrected via Text Search to LINK_CORRECTED
+    const corrected = await resolvePlace(
+      {
+        placeId: 'ChIJ_WRONG_999',
+        refs: [
+          {
+            id: 'S!P5',
+            expectedText: 'MSV Mahal, Main Road, Ramanathapuram 623501',
+            pincode: '623501',
+            originalUrl: 'https://www.google.com/maps/place/?q=place_id:ChIJ_WRONG_999',
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async (url) => {
+        if (String(url).includes('places/ChIJ_WRONG_999')) {
+          return new Response(JSON.stringify(wrongPlace), { status: 200 });
+        }
+        return new Response(JSON.stringify({ places: [correctPlace] }), { status: 200 });
+      },
+      { autoCorrectLinks: true }
+    );
+    expect(corrected[0].status).toBe('VERIFIED');
+    expect(corrected[0].placeId).toBe('ChIJ_CORRECT_123');
+    expect(corrected[0].linkStatus).toBe('LINK_CORRECTED');
+    expect(corrected[0].verifiedMapsUrl).toBe('https://www.google.com/maps/place/?q=place_id:ChIJ_CORRECT_123');
+
+    // 3. Broken (404) Place ID -> auto-corrected via Text Search to LINK_CORRECTED
+    const brokenFixed = await resolvePlace(
+      {
+        placeId: 'ChIJ_BROKEN_404',
+        refs: [
+          {
+            id: 'S!P6',
+            expectedText: 'MSV Mahal, Main Road, Ramanathapuram 623501',
+            pincode: '623501',
+            originalUrl: 'https://www.google.com/maps/place/?q=place_id:ChIJ_BROKEN_404',
+          },
+        ],
+      },
+      'test-key',
+      generateDigipin,
+      async (url) => {
+        if (String(url).includes('places/ChIJ_BROKEN_404')) {
+          return new Response(JSON.stringify({}), { status: 404 });
+        }
+        return new Response(JSON.stringify({ places: [correctPlace] }), { status: 200 });
+      },
+      { autoCorrectLinks: true }
+    );
+    expect(brokenFixed[0].status).toBe('VERIFIED');
+    expect(brokenFixed[0].linkStatus).toBe('LINK_CORRECTED');
+  });
+
+  it('queues shortened Maps URLs and generates LINK_ADDED / LINK_CORRECTED + patches link cells in XLSX', async () => {
+    const grid = buildCanonicalGrid(1);
+    grid[3][7] = 'https://maps.app.goo.gl/short123'; // shortened URL without Place ID
+    const plan = scanDistrictSheet('Ramanathapuram', grid, [], { allowTextSearchFallback: true });
+    expect(plan.entries[0].status).toBe('PENDING');
+    expect(plan.entries[0].linkA1).toBe('H4');
+
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const xlsxBytes = zipSync({
+      'xl/workbook.xml': enc(
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Ramanathapuram" sheetId="1" r:id="rId1"/></sheets></workbook>'
+      ),
+      'xl/_rels/workbook.xml.rels': enc(
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>'
+      ),
+      'xl/worksheets/sheet1.xml': enc(
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="4"><c r="H4" t="inlineStr"><is><t>https://maps.app.goo.gl/short123</t></is></c></row></sheetData></worksheet>'
+      ),
+    });
+
+    const archive = parseXlsxArchive(xlsxBytes);
+    const patched = buildPatchedWorkbook(archive, {
+      'xl/worksheets/sheet1.xml': {
+        H4: {
+          value: 'https://www.google.com/maps/place/?q=place_id:ChIJ_CORRECT_123',
+          allowOverwrite: true,
+          isUrl: true,
+        },
+        N4: 9.363912,
+        O4: 78.839514,
+        P4: 'MC8T-J94K-LT',
+      },
+    });
+
+    const verifiedArchive = parseXlsxArchive(patched);
+    const { values } = readXlsxSheet(verifiedArchive, 'xl/worksheets/sheet1.xml');
+    expect(values[3][7]).toBe('https://www.google.com/maps/place/?q=place_id:ChIJ_CORRECT_123');
+    expect(values[3][15]).toBe('MC8T-J94K-LT');
+
+    const csv = generateLinkAuditCsv(plan.entries);
+    expect(csv).toContain('Target Cell Address');
+    expect(csv).toContain('H4');
   });
 });

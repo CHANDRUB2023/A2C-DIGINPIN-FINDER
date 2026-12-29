@@ -27,6 +27,7 @@ export type Reference = {
   state?: string;
   lat?: number;
   lon?: number;
+  originalUrl?: string;
 };
 
 export type PlaceJob = {
@@ -45,6 +46,14 @@ export type VerificationEvidence = {
   digipinReverified: boolean;
 };
 
+export type LinkVerificationStatus =
+  | 'LINK_VERIFIED'
+  | 'LINK_CORRECTED'
+  | 'LINK_ADDED'
+  | 'LINK_MISMATCH'
+  | 'LINK_UNVERIFIED'
+  | 'EXISTING_COORDINATE_CONFLICT';
+
 export type Result = {
   id: string;
   placeId: string;
@@ -55,6 +64,9 @@ export type Result = {
   lat?: number;
   lon?: number;
   digipin?: string;
+  verifiedMapsUrl?: string;
+  linkStatus?: LinkVerificationStatus;
+  linkReason?: string;
   evidence?: VerificationEvidence;
 };
 
@@ -243,20 +255,32 @@ export function parseJobs(body: unknown): PlaceJob[] {
   return jobs as PlaceJob[];
 }
 
+export function buildCanonicalMapsUrl(placeId: string): string {
+  return `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(placeId)}`;
+}
+
 function validatePlaceForRef(
   place: Place,
   ref: Reference,
   encode: Encoder,
   source: 'PLACE_DETAILS' | 'TEXT_SEARCH',
-  lookupKey?: string
+  lookupKey?: string,
+  linkStatusOverride?: LinkVerificationStatus,
+  linkReasonOverride?: string
 ): Result {
   const pid = typeof place.id === 'string' ? place.id : '';
-  const fail = (status: Result['status'], reason: string): Result => ({
+  const fail = (
+    status: Result['status'],
+    reason: string,
+    linkStatus: LinkVerificationStatus = ref.originalUrl ? 'LINK_MISMATCH' : 'LINK_UNVERIFIED'
+  ): Result => ({
     id: ref.id,
     placeId: pid,
     ...(lookupKey ? { lookupKey } : {}),
     status,
     reason,
+    linkStatus,
+    linkReason: reason,
   });
 
   if (place.movedPlaceId) return fail('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
@@ -311,9 +335,22 @@ function validatePlaceForRef(
   if (ref.lat !== undefined && ref.lon !== undefined) {
     const sourceCode = encode(ref.lat, ref.lon);
     if (!sourceCode.isValid || sourceCode.rawCode !== code.rawCode) {
-      return fail('REVIEW_REQUIRED', 'Existing source coordinates encode to a different DIGIPIN cell');
+      return fail(
+        'REVIEW_REQUIRED',
+        'Existing source coordinates encode to a different DIGIPIN cell',
+        'EXISTING_COORDINATE_CONFLICT'
+      );
     }
   }
+
+  const verifiedMapsUrl = PLACE_ID.test(pid) ? buildCanonicalMapsUrl(pid) : undefined;
+  const linkStatus: LinkVerificationStatus =
+    linkStatusOverride ||
+    (source === 'PLACE_DETAILS'
+      ? 'LINK_VERIFIED'
+      : ref.originalUrl
+        ? 'LINK_CORRECTED'
+        : 'LINK_ADDED');
 
   return {
     id: ref.id,
@@ -328,6 +365,15 @@ function validatePlaceForRef(
     lat,
     lon,
     digipin,
+    verifiedMapsUrl,
+    linkStatus,
+    linkReason:
+      linkReasonOverride ||
+      (linkStatus === 'LINK_VERIFIED'
+        ? 'Existing Google Maps Place ID confirmed'
+        : linkStatus === 'LINK_CORRECTED'
+          ? 'Replaced incorrect/outdated link with verified Place ID URL'
+          : 'Added verified Google Maps Place ID link'),
     evidence: {
       source,
       coordSource: 'PROVIDER_MAP_PIN',
@@ -371,26 +417,88 @@ export async function corroborateWithGeocoder(
   }
 }
 
+async function searchByTextForRef(
+  ref: Reference,
+  key: string,
+  encode: Encoder,
+  request: typeof fetch,
+  lookupKey?: string,
+  corroborate?: boolean
+): Promise<Result | null> {
+  const queryText = [ref.placeName, ref.address || ref.expectedText, ref.pincode].filter(Boolean).join(', ');
+  if (!queryText.trim()) return null;
+
+  try {
+    const response = await request('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': key,
+        'X-Goog-FieldMask':
+          'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
+      },
+      body: JSON.stringify({
+        textQuery: queryText,
+        regionCode: 'IN',
+        pageSize: 5,
+      }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (!response.ok) return null;
+    const data = (await response.json()) as { places?: Place[] };
+    const candidates = Array.isArray(data.places) ? data.places : [];
+    if (candidates.length === 0) return null;
+
+    const verifiedPlaces = candidates.filter(
+      (c) => validatePlaceForRef(c, ref, encode, 'TEXT_SEARCH', lookupKey).status === 'VERIFIED'
+    );
+    if (verifiedPlaces.length !== 1) return null;
+
+    const chosen = verifiedPlaces[0];
+    if (corroborate) {
+      const corr = await corroborateWithGeocoder(chosen, key, request);
+      if (!corr.ok) return null;
+    }
+
+    const linkStatus: LinkVerificationStatus = ref.originalUrl ? 'LINK_CORRECTED' : 'LINK_ADDED';
+    const linkReason = ref.originalUrl
+      ? 'Replaced incorrect/outdated Google Maps link with verified Place ID URL'
+      : 'Added verified Google Maps Place ID link';
+
+    return validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', lookupKey, linkStatus, linkReason);
+  } catch {
+    return null;
+  }
+}
+
 export async function resolvePlace(
   job: PlaceJob,
   key: string,
   encode: Encoder,
   request: typeof fetch = fetch,
-  options: { corroborate?: boolean } = {}
+  options: { corroborate?: boolean; autoCorrectLinks?: boolean } = {}
 ): Promise<Result[]> {
   const pid = job.placeId || '';
-  const all = (status: Result['status'], reason: string): Result[] =>
+  const all = (
+    status: Result['status'],
+    reason: string,
+    linkStatus?: LinkVerificationStatus
+  ): Result[] =>
     job.refs.map((ref) => ({
       id: ref.id,
       placeId: pid,
       ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
       status,
       reason,
+      ...(linkStatus ? { linkStatus, linkReason: reason } : {}),
     }));
 
   // Priority 1: Exact Google Maps Place ID
   if (pid) {
-    let place: Place;
+    let place: Place | null = null;
+    let p1Failure: Result[] | null = null;
     try {
       const response = await request(
         `https://places.googleapis.com/v1/places/${encodeURIComponent(pid)}`,
@@ -409,34 +517,93 @@ export async function resolvePlace(
         return all('RETRY_PENDING', `Google HTTP ${response.status}`);
       }
       if (response.status === 404) {
-        return all('NOT_FOUND', 'Place ID not found; no fallback used');
-      }
-      if (!response.ok) {
+        p1Failure = all('NOT_FOUND', 'Place ID not found; no fallback used', 'LINK_MISMATCH');
+      } else if (!response.ok) {
         return all('FAILED', `Google HTTP ${response.status}; check key, API, billing and input`);
-      }
-      place = (await response.json()) as Place;
-      if (!place || typeof place !== 'object') {
-        return all('RETRY_PENDING', 'Malformed Google response');
+      } else {
+        const parsed = (await response.json()) as Place;
+        if (!parsed || typeof parsed !== 'object') {
+          return all('RETRY_PENDING', 'Malformed Google response');
+        }
+        place = parsed;
       }
     } catch {
       return all('RETRY_PENDING', 'Google request timed out or returned invalid data');
     }
 
-    if (place.id !== pid || place.movedPlaceId) {
-      return all('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
+    if (p1Failure) {
+      if (options.autoCorrectLinks) {
+        const corrected = await Promise.all(
+          job.refs.map((ref) =>
+            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate)
+          )
+        );
+        if (corrected.some((c) => c !== null)) {
+          return corrected.map((c, idx) => c || p1Failure![idx]);
+        }
+      }
+      return p1Failure;
+    }
+
+    if (place!.id !== pid || place!.movedPlaceId) {
+      const mismatchResults = all(
+        'REVIEW_REQUIRED',
+        'Returned or moved Place ID differs from source',
+        'LINK_MISMATCH'
+      );
+      if (options.autoCorrectLinks) {
+        const corrected = await Promise.all(
+          job.refs.map((ref) =>
+            searchByTextForRef(ref, key, encode, request, job.lookupKey, options.corroborate)
+          )
+        );
+        if (corrected.some((c) => c !== null)) {
+          return corrected.map((c, idx) => c || mismatchResults[idx]);
+        }
+      }
+      return mismatchResults;
     }
 
     if (options.corroborate) {
-      const corr = await corroborateWithGeocoder(place, key, request);
+      const corr = await corroborateWithGeocoder(place!, key, request);
       if (!corr.ok) {
         return all(
           'REVIEW_REQUIRED',
-          `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
+          `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`,
+          'LINK_MISMATCH'
         );
       }
     }
 
-    return job.refs.map((ref) => validatePlaceForRef(place, ref, encode, 'PLACE_DETAILS', job.lookupKey));
+    const p1Results = job.refs.map((ref) =>
+      validatePlaceForRef(place!, ref, encode, 'PLACE_DETAILS', job.lookupKey)
+    );
+
+    if (options.autoCorrectLinks) {
+      const out: Result[] = [];
+      for (let i = 0; i < p1Results.length; i++) {
+        const r = p1Results[i];
+        if (
+          r.status === 'REVIEW_REQUIRED' &&
+          r.linkStatus !== 'EXISTING_COORDINATE_CONFLICT'
+        ) {
+          const replacement = await searchByTextForRef(
+            job.refs[i],
+            key,
+            encode,
+            request,
+            job.lookupKey,
+            options.corroborate
+          );
+          out.push(replacement || r);
+        } else {
+          out.push(r);
+        }
+      }
+      return out;
+    }
+
+    return p1Results;
   }
 
   // Priority 2: Place Name + Full Address Search (only when no usable Place ID)

@@ -3,7 +3,13 @@
  * and audit summarizer. Maps all 3 destination cells per group: Latitude, Longitude, DIGIPIN.
  */
 
-import type { PlaceJob, Reference, Result, VerificationEvidence } from '@/lib/geocoding/strict-place';
+import type {
+  LinkVerificationStatus,
+  PlaceJob,
+  Reference,
+  Result,
+  VerificationEvidence,
+} from '@/lib/geocoding/strict-place';
 import {
   validateWorksheetSchema,
   type SchemaValidationResult,
@@ -48,11 +54,13 @@ export interface SheetEntry {
   lonCol: number;
   latA1: string;
   lonA1: string;
+  linkA1: string;
   a1: string;
   category: string;
   placeName: string;
   address: string;
   placeId: string;
+  verifiedPlaceId?: string;
   lookupKey?: string;
   expectedText: string;
   pincode?: string;
@@ -63,9 +71,15 @@ export interface SheetEntry {
   verifiedLon?: number;
   digipin?: string;
   existingDigipin?: string;
+  originalLink: string;
+  verifiedMapsUrl?: string;
+  linkStatus?: LinkVerificationStatus;
+  linkReason?: string;
+  linkHasFormula?: boolean;
   needsLat: boolean;
   needsLon: boolean;
   needsDigipin: boolean;
+  needsLink: boolean;
   status: CellStatus;
   reason: string;
   evidence?: VerificationEvidence;
@@ -365,8 +379,11 @@ export function scanDistrictSheet(
       const pid = extractPlaceId(link, linkFormula);
       const latA1 = colIndexToLetter(g.latCol) + (r + 1);
       const lonA1 = colIndexToLetter(g.lonCol) + (r + 1);
+      const linkA1 = colIndexToLetter(g.link) + (r + 1);
       const a1 = colIndexToLetter(g.target) + (r + 1);
       const id = `${sheet}!${a1}`;
+      const linkHasFormula = linkFormula.trim().startsWith('=');
+      const originalLink = link || (linkFormula && !linkHasFormula ? linkFormula.trim() : '');
 
       const fingerprint = JSON.stringify([
         g.category,
@@ -437,10 +454,12 @@ export function scanDistrictSheet(
         status = 'REVIEW_REQUIRED';
         reason = 'Missing usable Place ID or source name';
       } else if (!pid && expectedText) {
-        if (options.allowTextSearchFallback && (pincode || address)) {
+        if (options.allowTextSearchFallback && (pincode || address || originalLink)) {
           lookupKey = `TEXT:${expectedText.toLowerCase()}`;
           status = 'PENDING';
-          reason = 'No Place ID; queued for Place Name + Address verification';
+          reason = originalLink
+            ? 'Maps link lacks Place ID (e.g. shortened/search URL); queued for Place Name + Address verification'
+            : 'Missing Maps link; queued for Place Name + Address verification';
         } else {
           status = 'REVIEW_REQUIRED';
           reason = 'Missing usable Place ID or source name';
@@ -459,6 +478,7 @@ export function scanDistrictSheet(
         lonCol: g.lonCol + 1,
         latA1,
         lonA1,
+        linkA1,
         a1,
         category: g.category,
         placeName: name,
@@ -469,9 +489,12 @@ export function scanDistrictSheet(
         pincode,
         ...(coordsValid ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
         ...(hasPin ? { existingDigipin: existing } : {}),
+        originalLink,
+        linkHasFormula,
         needsLat,
         needsLon,
         needsDigipin,
+        needsLink: !originalLink && !linkHasFormula,
         status,
         reason,
         attempts: 0,
@@ -525,6 +548,7 @@ export function buildPlaceJobs(
       ...(e.address ? { address: e.address } : {}),
       ...(e.pincode ? { pincode: e.pincode } : {}),
       ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
+      ...(e.originalLink ? { originalUrl: e.originalLink } : {}),
     };
     job.refs.push(ref);
   }
@@ -728,6 +752,41 @@ export function generateIntegrityAuditCsv(report: IntegrityAuditReport): string 
         csvEscape(c.passed ? 'PASS' : 'FAIL'),
         csvEscape(c.details),
         csvEscape(report.timestamp),
+      ].join(',')
+    ),
+  ];
+  return rows.join('\r\n');
+}
+
+export function generateLinkAuditCsv(entries: SheetEntry[]): string {
+  const header = [
+    'Worksheet',
+    'Row',
+    'Category',
+    'Place Name and Address',
+    'Original Maps Link',
+    'Original Place ID',
+    'Verified Replacement Link',
+    'Verified Place ID',
+    'Target Cell Address',
+    'Correction Reason',
+    'Verification Status',
+  ];
+  const rows = [
+    header.join(','),
+    ...entries.map((e) =>
+      [
+        csvEscape(e.sheet),
+        csvEscape(e.row),
+        csvEscape(e.category),
+        csvEscape(e.expectedText),
+        csvEscape(e.originalLink),
+        csvEscape(e.placeId),
+        csvEscape(e.verifiedMapsUrl || ''),
+        csvEscape(e.verifiedPlaceId || ''),
+        csvEscape(e.linkA1),
+        csvEscape(e.linkReason || e.reason),
+        csvEscape(e.linkStatus || (e.originalLink ? 'LINK_UNVERIFIED' : 'LINK_UNVERIFIED')),
       ].join(',')
     ),
   ];
