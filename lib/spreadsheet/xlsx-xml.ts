@@ -217,14 +217,23 @@ export function readXlsxSheet(
   return { values, formulas };
 }
 
-export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, string>): Uint8Array {
+export type CellPatchValue = string | number;
+
+export function patchSheetXml(
+  xmlBytes: Uint8Array,
+  patches: Record<string, CellPatchValue>
+): Uint8Array {
   const entries = Object.entries(patches);
   if (entries.length === 0) return xmlBytes;
 
-  const byRow = new Map<number, Map<string, string>>();
-  for (const [a1, code] of entries) {
-    if (!DIGIPIN_CODE_RE.test(code)) {
-      throw new Error(`Invalid output DIGIPIN: ${code}`);
+  const byRow = new Map<number, Map<string, CellPatchValue>>();
+  for (const [a1, val] of entries) {
+    if (typeof val === 'number') {
+      if (!Number.isFinite(val)) {
+        throw new Error(`Invalid numeric coordinate for ${a1}: ${val}`);
+      }
+    } else if (!DIGIPIN_CODE_RE.test(val)) {
+      throw new Error(`Invalid output DIGIPIN: ${val}`);
     }
     const rowNum = Number(a1.match(/\d+/)?.[0]);
     if (!Number.isFinite(rowNum)) throw new Error(`Invalid cell reference: ${a1}`);
@@ -233,15 +242,18 @@ export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, stri
       rowMap = new Map();
       byRow.set(rowNum, rowMap);
     }
-    rowMap.set(a1, code);
+    rowMap.set(a1, val);
   }
 
   const content = new TextDecoder('utf-8').decode(xmlBytes);
   const written = new Set<string>();
 
-  const makeInlineCell = (a1: string, code: string, attrs?: string): string => {
+  const makePatchedCell = (a1: string, val: CellPatchValue, attrs?: string): string => {
     const cleanAttrs = (attrs || ` r="${a1}"`).replace(/\s+t="[^"]*"/g, '').replace(/\s*\/$/, '').trimEnd();
-    return `<c${cleanAttrs} t="inlineStr"><is><t>${code}</t></is></c>`;
+    if (typeof val === 'number') {
+      return `<c${cleanAttrs}><v>${val}</v></c>`;
+    }
+    return `<c${cleanAttrs} t="inlineStr"><is><t>${val}</t></is></c>`;
   };
 
   const rowRe = /<row\b([^>]*?\br="(\d+)"[^>]*?)>([\s\S]*?)<\/row>/g;
@@ -266,7 +278,7 @@ export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, stri
       const sortedKeys = [...remaining.keys()].sort((a, b) => columnIndexFromA1(a) - columnIndexFromA1(b));
       for (const a1 of sortedKeys) {
         if (columnIndexFromA1(a1) < columnIndexFromA1(ref)) {
-          chunks.push(makeInlineCell(a1, remaining.get(a1)!));
+          chunks.push(makePatchedCell(a1, remaining.get(a1)!));
           remaining.delete(a1);
           written.add(a1);
         }
@@ -276,7 +288,7 @@ export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, stri
         if (cBody.trim() && !/^\s*(?:<v\s*\/>|<v>\s*<\/v>)\s*$/.test(cBody)) {
           throw new Error(`Target is not a physically blank cell: ${ref}`);
         }
-        chunks.push(makeInlineCell(ref, remaining.get(ref)!, cAttrs));
+        chunks.push(makePatchedCell(ref, remaining.get(ref)!, cAttrs));
         remaining.delete(ref);
         written.add(ref);
       } else {
@@ -288,7 +300,7 @@ export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, stri
 
     const leftoverKeys = [...remaining.keys()].sort((a, b) => columnIndexFromA1(a) - columnIndexFromA1(b));
     for (const a1 of leftoverKeys) {
-      chunks.push(makeInlineCell(a1, remaining.get(a1)!));
+      chunks.push(makePatchedCell(a1, remaining.get(a1)!));
       written.add(a1);
     }
 
@@ -305,7 +317,7 @@ export function patchSheetXml(xmlBytes: Uint8Array, patches: Record<string, stri
 
 export function buildPatchedWorkbook(
   archive: XlsxArchive,
-  patchesByPart: Record<string, Record<string, string>>
+  patchesByPart: Record<string, Record<string, CellPatchValue>>
 ): Uint8Array {
   const nextFiles: Record<string, Uint8Array> = {};
   for (const [part, bytes] of Object.entries(archive.files)) {
@@ -320,12 +332,16 @@ export function buildPatchedWorkbook(
   for (const [part, patches] of Object.entries(patchesByPart)) {
     if (!patches || Object.keys(patches).length === 0) continue;
     const { values } = readXlsxSheet(verifyArchive, part);
-    for (const [a1, expectedCode] of Object.entries(patches)) {
+    for (const [a1, expectedVal] of Object.entries(patches)) {
       const r = Number(a1.match(/\d+/)![0]) - 1;
       const c = columnIndexFromA1(a1);
       const actual = values[r]?.[c] ?? '';
-      if (actual !== expectedCode) {
-        throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedCode}, got ${actual}`);
+      if (typeof expectedVal === 'number') {
+        if (Math.abs(Number(actual) - expectedVal) > 1e-12) {
+          throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedVal}, got ${actual}`);
+        }
+      } else if (actual !== expectedVal) {
+        throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedVal}, got ${actual}`);
       }
     }
   }

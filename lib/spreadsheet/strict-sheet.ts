@@ -1,9 +1,9 @@
 /**
  * Strict 29-group district spreadsheet scanner, job builder, response validator,
- * and audit summarizer. Mirrors `scripts/sheets/core.js` with full TypeScript types.
+ * and audit summarizer. Maps all 3 destination cells per group: Latitude, Longitude, DIGIPIN.
  */
 
-import type { PlaceJob, Reference, Result } from '@/lib/geocoding/strict-place';
+import type { PlaceJob, Reference, Result, VerificationEvidence } from '@/lib/geocoding/strict-place';
 
 export type CellStatus =
   | 'PENDING'
@@ -24,6 +24,8 @@ export interface GroupLayout {
   address?: number;
   link: number;
   pin?: number;
+  latCol: number;
+  lonCol: number;
   target: number;
 }
 
@@ -38,16 +40,31 @@ export interface SheetEntry {
   sheet: string;
   row: number;
   column: number;
+  latCol: number;
+  lonCol: number;
+  latA1: string;
+  lonA1: string;
   a1: string;
   category: string;
+  placeName: string;
+  address: string;
   placeId: string;
+  lookupKey?: string;
   expectedText: string;
   pincode?: string;
   lat?: number;
   lon?: number;
+  verifiedName?: string;
+  verifiedLat?: number;
+  verifiedLon?: number;
+  digipin?: string;
+  existingDigipin?: string;
+  needsLat: boolean;
+  needsLon: boolean;
+  needsDigipin: boolean;
   status: CellStatus;
   reason: string;
-  digipin?: string;
+  evidence?: VerificationEvidence;
   attempts: number;
   fingerprint: string;
 }
@@ -62,6 +79,7 @@ export interface SheetScanPlan {
 
 export interface SheetSummary {
   total: number;
+  totalTargetCells: number;
   accounted: number;
   unaccounted: number;
   uniquePendingPlaceIds: number;
@@ -160,18 +178,21 @@ export function detectDistrictLayout(values: string[][]): SheetLayout {
 
   const top = candidates[0];
   const h = values[top];
+  const target = uniqueHeader(h, 'DIGIPIN');
   const venue: GroupLayout = {
     category: 'VENUE',
     name: uniqueHeader(h, 'NAME OF THE VENUE'),
     address: uniqueHeader(h, 'ADDRESS'),
     link: uniqueHeader(h, 'LOCATION'),
     pin: uniqueHeader(h, 'PINCODE'),
-    target: uniqueHeader(h, 'DIGIPIN'),
+    latCol: target - 2,
+    lonCol: target - 1,
+    target,
   };
 
   if (
-    !['LATITUDE', 'LATIITUDE'].includes(label(h[venue.target - 2])) ||
-    !['LONGITUDE', 'LONGTITUDE'].includes(label(h[venue.target - 1]))
+    !['LATITUDE', 'LATIITUDE'].includes(label(h[venue.latCol])) ||
+    !['LONGITUDE', 'LONGTITUDE'].includes(label(h[venue.lonCol]))
   ) {
     throw new Error('Venue coordinates not adjacent to DIGIPIN');
   }
@@ -215,6 +236,8 @@ export function detectDistrictLayout(values: string[][]): SheetLayout {
       category: category === 'NAME' ? 'HOSPITAL' : category,
       name,
       link: i - 4,
+      latCol: i - 2,
+      lonCol: i - 1,
       target: i,
     });
   });
@@ -229,7 +252,8 @@ export function detectDistrictLayout(values: string[][]): SheetLayout {
 export function scanDistrictSheet(
   sheet: string,
   values: string[][],
-  formulas: string[][] = []
+  formulas: string[][] = [],
+  options: { allowTextSearchFallback?: boolean } = {}
 ): SheetScanPlan {
   const layout = detectDistrictLayout(values);
   const entries: SheetEntry[] = [];
@@ -254,8 +278,10 @@ export function scanDistrictSheet(
       const linkFormula = clean(cellAt(formulas, r, g.link));
       const existing = clean(cellAt(values, r, g.target));
       const targetFormula = clean(cellAt(formulas, r, g.target));
-      const latStr = clean(cellAt(values, r, g.target - 2));
-      const lonStr = clean(cellAt(values, r, g.target - 1));
+      const latStr = clean(cellAt(values, r, g.latCol));
+      const latFormula = clean(cellAt(formulas, r, g.latCol));
+      const lonStr = clean(cellAt(values, r, g.lonCol));
+      const lonFormula = clean(cellAt(formulas, r, g.lonCol));
       const expectedText = [name, address].filter(present).join(', ');
       const explicitPin = g.pin === undefined ? '' : clean(cellAt(values, r, g.pin));
       const pins = [...new Set(expectedText.match(/\b\d{6}\b/g) || [])];
@@ -265,8 +291,11 @@ export function scanDistrictSheet(
           ? pins[0]
           : undefined;
       const pid = extractPlaceId(link, linkFormula);
+      const latA1 = colIndexToLetter(g.latCol) + (r + 1);
+      const lonA1 = colIndexToLetter(g.lonCol) + (r + 1);
       const a1 = colIndexToLetter(g.target) + (r + 1);
       const id = `${sheet}!${a1}`;
+
       const fingerprint = JSON.stringify([
         g.category,
         name,
@@ -275,55 +304,102 @@ export function scanDistrictSheet(
         linkFormula,
         explicitPin,
         latStr,
+        latFormula,
         lonStr,
+        lonFormula,
         existing,
         targetFormula,
       ]);
 
+      const hasAnyFormula = Boolean(targetFormula || latFormula || lonFormula);
+      const hasLat = latStr !== '';
+      const hasLon = lonStr !== '';
+      const hasPin = existing !== '';
+      const coordsValid =
+        hasLat &&
+        hasLon &&
+        Number.isFinite(Number(latStr)) &&
+        Number.isFinite(Number(lonStr));
+
       let status: CellStatus = 'PENDING';
       let reason = '';
-      if (targetFormula) {
+      let needsLat = !hasLat;
+      let needsLon = !hasLon;
+      let needsDigipin = !hasPin;
+      let lookupKey: string | undefined;
+
+      if (hasAnyFormula) {
         status = 'EXISTING_FORMULA';
-        reason = 'Target contains a formula; preserved';
-      } else if (existing !== '') {
+        reason = 'Target Lat/Lon/DIGIPIN contains a formula; preserved';
+        needsLat = false;
+        needsLon = false;
+        needsDigipin = false;
+      } else if (hasLat && hasLon && hasPin) {
+        status = coordsValid && isValidRawDigipin(existing) ? 'EXISTING_UNVALIDATED' : 'EXISTING_INVALID';
+        reason = 'Existing Lat/Lon/DIGIPIN preserved; no overwrite';
+        needsLat = false;
+        needsLon = false;
+        needsDigipin = false;
+      } else if (!hasLat && !hasLon && hasPin && !isValidRawDigipin(existing)) {
+        status = 'EXISTING_INVALID';
+        reason = 'Existing DIGIPIN format is invalid; manual review';
+        needsLat = false;
+        needsLon = false;
+        needsDigipin = false;
+      } else if (hasPin && !hasLat && !hasLon && ![name, address, link, linkFormula].some(present)) {
         status = isValidRawDigipin(existing) ? 'EXISTING_UNVALIDATED' : 'EXISTING_INVALID';
         reason = 'Existing target preserved; no independent location validation';
+        needsLat = false;
+        needsLon = false;
+        needsDigipin = false;
       } else if (orphan) {
         status = 'REVIEW_REQUIRED';
         reason = 'Row has data but no venue name';
       } else if (![name, address, link, linkFormula, latStr, lonStr].some(present)) {
         status = 'MISSING_LOCATION';
         reason = 'No source location in this group';
-      } else if (!pid || !expectedText) {
-        status = 'REVIEW_REQUIRED';
-        reason = 'Missing usable Place ID or source name';
-      } else if (
-        (latStr || lonStr) &&
-        (!latStr || !lonStr || !Number.isFinite(Number(latStr)) || !Number.isFinite(Number(lonStr)))
-      ) {
+      } else if (hasLat !== hasLon || (hasLat && !coordsValid)) {
         status = 'REVIEW_REQUIRED';
         reason = 'Incomplete or invalid source coordinates';
+      } else if (!pid && !expectedText) {
+        status = 'REVIEW_REQUIRED';
+        reason = 'Missing usable Place ID or source name';
+      } else if (!pid && expectedText) {
+        if (options.allowTextSearchFallback && (pincode || address)) {
+          lookupKey = `TEXT:${expectedText.toLowerCase()}`;
+          status = 'PENDING';
+          reason = 'No Place ID; queued for Place Name + Address verification';
+        } else {
+          status = 'REVIEW_REQUIRED';
+          reason = 'Missing usable Place ID or source name';
+        }
       } else if (pins.length > 1 || (pincode && pins.length > 0 && !pins.includes(pincode))) {
         status = 'REVIEW_REQUIRED';
         reason = 'Conflicting or multiple source pincodes';
       }
-
-      const hasCoords =
-        Boolean(latStr && lonStr) &&
-        Number.isFinite(Number(latStr)) &&
-        Number.isFinite(Number(lonStr));
 
       entries.push({
         id,
         sheet,
         row: r + 1,
         column: g.target + 1,
+        latCol: g.latCol + 1,
+        lonCol: g.lonCol + 1,
+        latA1,
+        lonA1,
         a1,
         category: g.category,
+        placeName: name,
+        address,
         placeId: pid,
+        ...(lookupKey ? { lookupKey } : {}),
         expectedText,
         pincode,
-        ...(hasCoords ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
+        ...(coordsValid ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
+        ...(hasPin ? { existingDigipin: existing } : {}),
+        needsLat,
+        needsLon,
+        needsDigipin,
         status,
         reason,
         attempts: 0,
@@ -335,25 +411,34 @@ export function scanDistrictSheet(
   return { sheet, layout, entries, orphanRows, blankRows };
 }
 
-export function buildPlaceJobs(entries: SheetEntry[], statuses: CellStatus[] = ['PENDING', 'RETRY_PENDING']): PlaceJob[] {
+export function buildPlaceJobs(
+  entries: SheetEntry[],
+  statuses: CellStatus[] = ['PENDING', 'RETRY_PENDING']
+): PlaceJob[] {
   const allowed = new Set(statuses);
-  const byId = new Map<string, PlaceJob>();
+  const byKey = new Map<string, PlaceJob>();
+
   for (const e of entries) {
-    if (!allowed.has(e.status) || !e.placeId) continue;
-    let job = byId.get(e.placeId);
+    if (!allowed.has(e.status)) continue;
+    const key = e.placeId || e.lookupKey;
+    if (!key) continue;
+
+    let job = byKey.get(key);
     if (!job) {
-      job = { placeId: e.placeId, refs: [] };
-      byId.set(e.placeId, job);
+      job = e.placeId ? { placeId: e.placeId, refs: [] } : { lookupKey: key, refs: [] };
+      byKey.set(key, job);
     }
     const ref: Reference = {
       id: e.id,
       expectedText: e.expectedText,
+      ...(e.placeName ? { placeName: e.placeName } : {}),
+      ...(e.address ? { address: e.address } : {}),
       ...(e.pincode ? { pincode: e.pincode } : {}),
       ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
     };
     job.refs.push(ref);
   }
-  return [...byId.values()];
+  return [...byKey.values()];
 }
 
 export function checkResolveResponse(batch: PlaceJob[], body: unknown): Result[] {
@@ -361,7 +446,7 @@ export function checkResolveResponse(batch: PlaceJob[], body: unknown): Result[]
   for (const job of batch) {
     for (const ref of job.refs) {
       if (expected.has(ref.id)) throw new Error('Duplicate requested cell');
-      expected.set(ref.id, job.placeId);
+      expected.set(ref.id, job.placeId || job.lookupKey || '');
     }
   }
 
@@ -378,20 +463,28 @@ export function checkResolveResponse(batch: PlaceJob[], body: unknown): Result[]
 
   const seen = new Set<string>();
   for (const r of parsed.results) {
+    const exp = expected.get(r?.id);
     if (
       !r ||
-      !expected.has(r.id) ||
-      expected.get(r.id) !== r.placeId ||
+      exp === undefined ||
+      (r.placeId !== exp && r.lookupKey !== exp) ||
       seen.has(r.id) ||
       !['VERIFIED', 'REVIEW_REQUIRED', 'NOT_FOUND', 'RETRY_PENDING', 'FAILED'].includes(r.status)
     ) {
       throw new Error('Mismatched API response; no cells from batch may be written');
     }
-    if (r.status === 'VERIFIED' && (!r.digipin || !isValidDigipinCode(r.digipin))) {
-      throw new Error('Invalid verified DIGIPIN in response');
-    }
-    if (r.status !== 'VERIFIED' && r.digipin) {
-      throw new Error('Unverified response must not contain a DIGIPIN');
+    if (r.status === 'VERIFIED') {
+      if (!r.digipin || !isValidDigipinCode(r.digipin)) {
+        throw new Error('Invalid verified DIGIPIN in response');
+      }
+      if (
+        (r.lat !== undefined && !Number.isFinite(r.lat)) ||
+        (r.lon !== undefined && !Number.isFinite(r.lon))
+      ) {
+        throw new Error('Invalid verified coordinates in response');
+      }
+    } else if (r.digipin || r.lat !== undefined || r.lon !== undefined) {
+      throw new Error('Unverified response must not contain coordinates or DIGIPIN');
     }
     seen.add(r.id);
   }
@@ -415,15 +508,16 @@ const ALL_STATUSES: CellStatus[] = [
 
 export function summarizeEntries(entries: SheetEntry[]): SheetSummary {
   const statuses = Object.fromEntries(ALL_STATUSES.map((s) => [s, 0])) as Record<CellStatus, number>;
-  const eligibleIds = new Set<string>();
+  const eligibleKeys = new Set<string>();
   let eligibleLocations = 0;
 
   for (const e of entries) {
     statuses[e.status] = (statuses[e.status] || 0) + 1;
-    if (e.placeId && e.expectedText && e.status !== 'MISSING_LOCATION') {
+    const key = e.placeId || e.lookupKey;
+    if (key && e.expectedText && e.status !== 'MISSING_LOCATION') {
       if (['PENDING', 'RETRY_PENDING', 'VERIFIED', 'APPLIED', 'NOT_FOUND', 'FAILED'].includes(e.status)) {
         eligibleLocations++;
-        eligibleIds.add(e.placeId);
+        eligibleKeys.add(key);
       }
     }
   }
@@ -433,10 +527,11 @@ export function summarizeEntries(entries: SheetEntry[]): SheetSummary {
 
   return {
     total: entries.length,
+    totalTargetCells: entries.length * 3,
     accounted,
     unaccounted: entries.length - accounted,
     uniquePendingPlaceIds: pendingJobs.length,
-    uniqueEligiblePlaceIds: eligibleIds.size,
+    uniqueEligiblePlaceIds: eligibleKeys.size,
     eligibleLocations,
     statuses,
   };
@@ -451,26 +546,44 @@ function csvEscape(v: string | number | undefined): string {
 export function generateAuditCsv(entries: SheetEntry[]): string {
   const header = [
     'Worksheet',
-    'Cell Reference',
+    'Row',
     'Category',
+    'Source Place Name',
+    'Source Address',
     'Place ID',
+    'Lat Cell',
+    'Lon Cell',
+    'DIGIPIN Cell',
     'Status',
+    'Verified Name',
+    'Verified Lat',
+    'Verified Lon',
     'Generated DIGIPIN',
-    'Reason',
     'Attempts',
+    'Evidence',
+    'Reason',
   ];
   const rows = [
     header.join(','),
     ...entries.map((e) =>
       [
         csvEscape(e.sheet),
-        csvEscape(e.a1),
+        csvEscape(e.row),
         csvEscape(e.category),
-        csvEscape(e.placeId),
+        csvEscape(e.placeName),
+        csvEscape(e.address),
+        csvEscape(e.placeId || e.lookupKey || ''),
+        csvEscape(e.latA1),
+        csvEscape(e.lonA1),
+        csvEscape(e.a1),
         csvEscape(e.status),
-        csvEscape(e.digipin || ''),
-        csvEscape(e.reason),
+        csvEscape(e.verifiedName || ''),
+        csvEscape(e.verifiedLat !== undefined ? e.verifiedLat : ''),
+        csvEscape(e.verifiedLon !== undefined ? e.verifiedLon : ''),
+        csvEscape(e.digipin || e.existingDigipin || ''),
         csvEscape(e.attempts),
+        csvEscape(e.evidence ? `${e.evidence.source}|${e.evidence.coordSource}` : ''),
+        csvEscape(e.reason),
       ].join(',')
     ),
   ];

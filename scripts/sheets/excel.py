@@ -69,9 +69,11 @@ def read_sheet(path, sheet):
 def patch_sheet(xml, patches):
     """Patch existing row bytes; maintain every unrelated XML token exactly."""
     content=xml.decode('utf-8'); byrow={}
-    for a1,code in patches.items():
-        if not PIN.fullmatch(code): raise ValueError('Invalid output DIGIPIN')
-        byrow.setdefault(int(re.search(r'\d+',a1).group()),{})[a1]=code
+    for a1,val in patches.items():
+        if isinstance(val, (int, float)):
+            if not (-90 <= float(val) <= 180): raise ValueError('Invalid output coordinate')
+        elif not PIN.fullmatch(str(val)): raise ValueError('Invalid output DIGIPIN')
+        byrow.setdefault(int(re.search(r'\d+',a1).group()),{})[a1]=val
     row_re=re.compile(r'<row\b(?P<attrs>[^>]*\br="(?P<number>\d+)"[^>]*?)>(?P<body>.*?)</row>',re.S)
     cell_re=re.compile(r'<c\b(?P<attrs>[^>]*\br="(?P<ref>[A-Z]+\d+)"[^>]*?)(?:\s*/>|>(?P<body>.*?)</c>)',re.S)
     written=set()
@@ -79,9 +81,11 @@ def patch_sheet(xml, patches):
         wanted=byrow.get(int(m['number']))
         if not wanted:return m.group()
         body=m['body']; cells=list(cell_re.finditer(body)); chunks=[]; cursor=0; remaining=dict(wanted)
-        def new_cell(a1,code,attrs=None):
+        def new_cell(a1,val,attrs=None):
             attrs=attrs or (' r="'+a1+'"');attrs=re.sub(r'\s+t="[^"]*"','',attrs).rstrip().rstrip('/')
-            return '<c'+attrs+' t="inlineStr"><is><t>'+code+'</t></is></c>'
+            if isinstance(val, (int, float)):
+                return '<c'+attrs+'><v>'+str(val)+'</v></c>'
+            return '<c'+attrs+' t="inlineStr"><is><t>'+str(val)+'</t></is></c>'
         for c in cells:
             chunks.append(body[cursor:c.start()]); ref=c['ref']
             for a1 in sorted(list(remaining),key=column_index):
@@ -134,8 +138,8 @@ def save_checkpoint(path,data):
 
 def audit_csv(path,entries):
     with path.open('w',encoding='utf-8-sig',newline='') as f:
-        writer=csv.writer(f);writer.writerow(['Cell','Category','Place ID','Status','Reason','DIGIPIN'])
-        for e in entries:writer.writerow([e['a1'],e['category'],e['placeId'],e['status'],e.get('reason',''),e.get('digipin','')])
+        writer=csv.writer(f);writer.writerow(['Worksheet','Row','Category','Source Place Name','Source Address','Place ID','Lat Cell','Lon Cell','DIGIPIN Cell','Status','Verified Name','Verified Lat','Verified Lon','DIGIPIN','Attempts','Reason'])
+        for e in entries:writer.writerow([e.get('sheet',''),e.get('row',''),e['category'],e.get('placeName',''),e.get('address',''),e['placeId'],e.get('latA1',''),e.get('lonA1',''),e['a1'],e['status'],e.get('verifiedName',''),e.get('verifiedLat',''),e.get('verifiedLon',''),e.get('digipin',e.get('existingDigipin','')),e.get('attempts',0),e.get('reason','')])
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('input',type=pathlib.Path);p.add_argument('--sheet',required=True)
@@ -198,11 +202,20 @@ def main():
             e=current[r['id']];attempts=e.get('attempts',0)+1;status=r['status']
             if status=='RETRY_PENDING' and attempts>=3:status='FAILED'
             e.update(status=status,reason=r['reason'],attempts=attempts)
-            if status=='VERIFIED':e['digipin']=r['digipin']
+            if status=='VERIFIED':
+                e['digipin']=r['digipin']
+                if 'verifiedName' in r: e['verifiedName']=r['verifiedName']
+                if 'lat' in r: e['verifiedLat']=r['lat']
+                if 'lon' in r: e['verifiedLon']=r['lon']
         checkpoint();print(f'Processed batch {index//10+1}/{(len(jobs)+9)//10}',flush=True)
     if any(e['status'] in ('PENDING','RETRY_PENDING') for e in entries):checkpoint();print('Remaining work: rerun same command with checkpoint. No Excel output written.');return
     if hashlib.sha256(a.input.read_bytes()).hexdigest()!=source_hash:raise ValueError('Source file changed while processing; refused export')
-    patches={e['a1']:e['digipin'] for e in entries if e['status']=='VERIFIED'}
+    patches={}
+    for e in entries:
+        if e['status']=='VERIFIED':
+            if e.get('needsDigipin',True): patches[e['a1']]=e['digipin']
+            if e.get('needsLat',False) and 'verifiedLat' in e: patches[e['latA1']]=e['verifiedLat']
+            if e.get('needsLon',False) and 'verifiedLon' in e: patches[e['lonA1']]=e['verifiedLon']
     checkpoint();patched=patch_sheet(xml,patches);export_copy(a.input,a.output,part,patched)
     for e in entries:
         if e['status']=='VERIFIED':e['status']='APPLIED'

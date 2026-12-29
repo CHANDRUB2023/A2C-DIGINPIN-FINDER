@@ -21,6 +21,7 @@ import {
   parseXlsxArchive,
   readXlsxSheet,
   buildPatchedWorkbook,
+  type CellPatchValue,
   type XlsxArchive,
 } from '@/lib/spreadsheet/xlsx-xml';
 import {
@@ -491,14 +492,22 @@ export default function BulkProcessor() {
               entry.status = 'VERIFIED';
               entry.reason = r.reason;
               entry.digipin = r.digipin;
+              entry.verifiedName = r.verifiedName;
+              entry.verifiedLat = r.lat;
+              entry.verifiedLon = r.lon;
+              entry.evidence = r.evidence;
             } else if (r.status === 'RETRY_PENDING') {
               entry.status = entry.attempts >= MAX_RETRY_ATTEMPTS ? 'FAILED' : 'RETRY_PENDING';
               entry.reason = r.reason;
               entry.digipin = undefined;
+              entry.verifiedLat = undefined;
+              entry.verifiedLon = undefined;
             } else {
               entry.status = r.status;
               entry.reason = r.reason;
               entry.digipin = undefined;
+              entry.verifiedLat = undefined;
+              entry.verifiedLon = undefined;
             }
           }
         }
@@ -525,7 +534,7 @@ export default function BulkProcessor() {
     setErrorBanner(null);
 
     try {
-      const patchesByPart: Record<string, Record<string, string>> = {};
+      const patchesByPart: Record<string, Record<string, CellPatchValue>> = {};
       const nextEntries = entries.map((e) => ({ ...e }));
 
       for (const sheetName of selectedSheets) {
@@ -535,7 +544,7 @@ export default function BulkProcessor() {
         const { values, formulas } = readXlsxSheet(archive, info.part);
         const freshPlan = scanDistrictSheet(sheetName, values, formulas);
         const freshById = new Map(freshPlan.entries.map((fe) => [fe.id, fe]));
-        const patches: Record<string, string> = {};
+        const patches: Record<string, CellPatchValue> = {};
 
         for (const e of nextEntries) {
           if (e.sheet !== sheetName) continue;
@@ -545,9 +554,13 @@ export default function BulkProcessor() {
               e.status = 'REVIEW_REQUIRED';
               e.reason = 'Source cell changed before export; write refused';
               e.digipin = undefined;
+              e.verifiedLat = undefined;
+              e.verifiedLon = undefined;
               continue;
             }
-            patches[e.a1] = e.digipin;
+            if (e.needsLat && e.verifiedLat !== undefined) patches[e.latA1] = e.verifiedLat;
+            if (e.needsLon && e.verifiedLon !== undefined) patches[e.lonA1] = e.verifiedLon;
+            if (e.needsDigipin) patches[e.a1] = e.digipin;
             e.status = 'APPLIED';
           }
         }
@@ -744,7 +757,9 @@ export default function BulkProcessor() {
             <div className="space-y-3">
               <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
                 <div className="p-2.5 bg-slate-50 border border-slate-200 rounded-xl text-center">
-                  <span className="text-[10px] uppercase font-bold text-slate-500 block">Total Targets</span>
+                  <span className="text-[10px] uppercase font-bold text-slate-500 block">
+                    Groups ({summary.totalTargetCells.toLocaleString()} cells)
+                  </span>
                   <span className="text-base font-extrabold text-slate-900">{summary.total.toLocaleString()}</span>
                 </div>
                 <div className="p-2.5 bg-blue-50 border border-blue-200 rounded-xl text-center">

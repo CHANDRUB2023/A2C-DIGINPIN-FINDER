@@ -19,6 +19,8 @@ import {
   verifySessionCookieValue,
   verifyAutomationToken,
 } from './session-auth';
+import { resolvePlace, normalizeLocationText } from '../geocoding/strict-place';
+import { generateDigipin } from '../digipin/digipin';
 
 function buildSampleDistrictGrid(rowsCount = 67): string[][] {
   const top = Array(201).fill('');
@@ -112,8 +114,18 @@ describe('strict-sheet scanner & audit', () => {
 
     const summary = summarizeEntries(plan.entries);
     expect(summary.total).toBe(1943);
+    expect(summary.totalTargetCells).toBe(5829);
     expect(summary.accounted).toBe(1943);
     expect(summary.unaccounted).toBe(0);
+    expect(plan.entries[0].latA1).toBe('N4');
+    expect(plan.entries[0].lonA1).toBe('O4');
+    expect(plan.entries[0].a1).toBe('P4');
+    expect(plan.entries[1].latA1).toBe('AG4');
+    expect(plan.entries[1].lonA1).toBe('AH4');
+    expect(plan.entries[1].a1).toBe('AI4');
+    expect(plan.entries[28].latA1).toBe('GP4');
+    expect(plan.entries[28].lonA1).toBe('GQ4');
+    expect(plan.entries[28].a1).toBe('GR4');
   });
 
   it('detects relocated columns and fails closed on missing headers', () => {
@@ -129,7 +141,9 @@ describe('strict-sheet scanner & audit', () => {
 
   it('protects formulas, existing codes, missing groups, conflicting pins, and orphan rows', () => {
     const v = buildSampleDistrictGrid(2);
-    v[3][15] = 'MC8T-J94K-LT'; // existing valid code
+    v[3][13] = '11.036957';
+    v[3][14] = '76.879269';
+    v[3][15] = 'MC8T-J94K-LT'; // existing valid Lat+Lon+DIGIPIN
     v[3][29] = ''; // missing group
     v[3][30] = '';
     v[3][35] = 'Hospital 623501 and 623502'; // conflicting pins
@@ -199,7 +213,7 @@ describe('xlsx-xml multi-sheet preservation & patching', () => {
     });
   }
 
-  it('preserves untouched sheets, formulas, styles, and verifies written DIGIPINs', () => {
+  it('patches numeric Lat/Lon and inlineStr DIGIPIN while preserving untouched sheets and formulas', () => {
     const origBytes = makeTestXlsx();
     const origCopy = new Uint8Array(origBytes);
     const archive = parseXlsxArchive(origBytes);
@@ -209,7 +223,11 @@ describe('xlsx-xml multi-sheet preservation & patching', () => {
     expect(formulas[3][16]).toBe('=1+2');
 
     const patchedBytes = buildPatchedWorkbook(archive, {
-      'xl/worksheets/sheet1.xml': { P4: 'MC8T-J94K-LT' },
+      'xl/worksheets/sheet1.xml': {
+        N4: 11.036957,
+        O4: 76.879269,
+        P4: 'MC8T-J94K-LT',
+      },
     });
 
     // Original buffer untouched
@@ -219,6 +237,8 @@ describe('xlsx-xml multi-sheet preservation & patching', () => {
     expect(outFiles['xl/worksheets/sheet2.xml']).toEqual(archive.files['xl/worksheets/sheet2.xml']);
 
     const outSheet1 = new TextDecoder().decode(outFiles['xl/worksheets/sheet1.xml']);
+    expect(outSheet1).toContain('<c r="N4"><v>11.036957</v></c>');
+    expect(outSheet1).toContain('<c r="O4"><v>76.879269</v></c>');
     expect(outSheet1).toContain('<c r="P4" s="7" t="inlineStr"><is><t>MC8T-J94K-LT</t></is></c>');
     expect(outSheet1).toContain('<c r="Q4"><f>1+2</f><v>3</v></c>');
   });
@@ -250,5 +270,102 @@ describe('session-auth cookie & token verification', () => {
     expect(verifySessionCookieValue(cookie, secret)).toBe(true);
     expect(verifySessionCookieValue(cookie + 'tamper', secret)).toBe(false);
     expect(verifySessionCookieValue(cookie, 'different-secret-0123456789abcdef')).toBe(false);
+  });
+});
+
+describe('strict-place 3-tier resolution, Tamil/English normalization, and Lat/Lon/DIGIPIN output', () => {
+  it('normalizes Tamil, English, punctuation, and abbreviations', () => {
+    expect(normalizeLocationText('Govt. Hosp Rd, Opp Bus Stand, TN')).toBe(
+      'government hospital road opposite bus stand tamil nadu'
+    );
+    expect(normalizeLocationText('அருள்மிகு ராமநாதசுவாமி திருக்கோவில்')).toBe(
+      'அருள்மிகு ராமநாதசுவாமி திருக்கோவில்'
+    );
+  });
+
+  it('returns verifiedName, exact numeric lat/lon, and regenerated DIGIPIN for Place ID', async () => {
+    const place = {
+      id: 'ChIJ_RAM_12345',
+      displayName: { text: 'MSV Mahal' },
+      formattedAddress: '12 Main Road, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.363912, longitude: 78.839514 },
+      types: ['event_venue'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+    const res = await resolvePlace(
+      {
+        placeId: 'ChIJ_RAM_12345',
+        refs: [{ id: 'Ramanathapuram!P4', expectedText: 'MSV Mahal, Main Rd, Ramanathapuram 623501', pincode: '623501' }],
+      },
+      'test-key',
+      generateDigipin,
+      async () => new Response(JSON.stringify(place), { status: 200 })
+    );
+    expect(res[0].status).toBe('VERIFIED');
+    expect(res[0].verifiedName).toBe('MSV Mahal');
+    expect(res[0].lat).toBe(9.363912);
+    expect(res[0].lon).toBe(78.839514);
+    expect(res[0].digipin).toBeDefined();
+    expect(res[0].evidence?.digipinReverified).toBe(true);
+  });
+
+  it('handles Priority 2 Place Name + Address search and rejects ambiguous multiple matches', async () => {
+    const cand1 = {
+      id: 'ChIJ_CAND_1',
+      displayName: { text: 'District Hospital' },
+      formattedAddress: 'Hospital Road, Ramanathapuram, Tamil Nadu 623501, India',
+      location: { latitude: 9.364, longitude: 78.835 },
+      types: ['hospital'],
+      addressComponents: [
+        { types: ['country'], shortText: 'IN' },
+        { types: ['postal_code'], longText: '623501' },
+      ],
+    };
+    const cand2 = { ...cand1, id: 'ChIJ_CAND_2' };
+
+    const uniqueRes = await resolvePlace(
+      {
+        lookupKey: 'TEXT:district hospital',
+        refs: [{ id: 'S!GR4', expectedText: 'District Hospital, Hospital Road, Ramanathapuram 623501', pincode: '623501' }],
+      },
+      'test-key',
+      generateDigipin,
+      async () => new Response(JSON.stringify({ places: [cand1] }), { status: 200 })
+    );
+    expect(uniqueRes[0].status).toBe('VERIFIED');
+    expect(uniqueRes[0].placeId).toBe('ChIJ_CAND_1');
+
+    const ambiguousRes = await resolvePlace(
+      {
+        lookupKey: 'TEXT:district hospital',
+        refs: [{ id: 'S!GR4', expectedText: 'District Hospital, Hospital Road, Ramanathapuram 623501', pincode: '623501' }],
+      },
+      'test-key',
+      generateDigipin,
+      async () => new Response(JSON.stringify({ places: [cand1, cand2] }), { status: 200 })
+    );
+    expect(ambiguousRes[0].status).toBe('REVIEW_REQUIRED');
+    expect(ambiguousRes[0].lat).toBeUndefined();
+    expect(ambiguousRes[0].digipin).toBeUndefined();
+  });
+
+  it('handles partial existing coordinates (lat+lon present, digipin missing) and single-coord conflict', () => {
+    const v = buildSampleDistrictGrid(2);
+    v[3][13] = '9.363912';
+    v[3][14] = '78.839514';
+    v[3][15] = ''; // DIGIPIN missing, Lat+Lon present
+    v[4][13] = '9.363912';
+    v[4][14] = ''; // Only Lat present -> conflict / REVIEW_REQUIRED
+
+    const plan = scanDistrictSheet('Ramanathapuram', v);
+    const byA1 = Object.fromEntries(plan.entries.map((e) => [e.a1, e]));
+    expect(byA1.P4.status).toBe('PENDING');
+    expect(byA1.P4.needsLat).toBe(false);
+    expect(byA1.P4.needsLon).toBe(false);
+    expect(byA1.P4.needsDigipin).toBe(true);
+    expect(byA1.P5.status).toBe('REVIEW_REQUIRED');
   });
 });

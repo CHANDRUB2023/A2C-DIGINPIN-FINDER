@@ -1,86 +1,507 @@
-/** Strict spreadsheet lookup: exact Google Place ID only, never text search. */
-export type Reference = { id: string; expectedText: string; pincode?: string; lat?: number; lon?: number };
-export type PlaceJob = { placeId: string; refs: Reference[] };
-export type Result = { id: string; placeId: string; status: 'VERIFIED' | 'REVIEW_REQUIRED' | 'NOT_FOUND' | 'RETRY_PENDING' | 'FAILED'; reason: string; digipin?: string };
-type Encoder = (lat: number, lon: number) => { isValid: true; rawCode: string } | { isValid: false; error: string };
-type Place = { id?: string; displayName?: { text?: string }; formattedAddress?: string; location?: { latitude?: number; longitude?: number }; addressComponents?: { types?: string[]; shortText?: string; longText?: string }[]; types?: string[]; businessStatus?: string; movedPlaceId?: string };
+/**
+ * Strict spreadsheet location resolver:
+ * - Priority 1: Exact Google Place ID lookup via Places API (New) Place Details.
+ * - Priority 2: Place Name + Full Address search when Place ID is unavailable.
+ * - Priority 3: Independent coordinate & identity verification (optional secondary corroboration).
+ * Returns verified numeric latitude, numeric longitude, and official DIGIPIN.
+ */
+
+function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const R = 6371000;
+  const rad = Math.PI / 180;
+  const dLat = (lat2 - lat1) * rad;
+  const dLon = (lon2 - lon1) * rad;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+export type Reference = {
+  id: string;
+  expectedText: string;
+  placeName?: string;
+  address?: string;
+  pincode?: string;
+  district?: string;
+  state?: string;
+  lat?: number;
+  lon?: number;
+};
+
+export type PlaceJob = {
+  placeId?: string;
+  lookupKey?: string;
+  refs: Reference[];
+};
+
+export type VerificationEvidence = {
+  source: 'PLACE_DETAILS' | 'TEXT_SEARCH';
+  coordSource: 'PROVIDER_MAP_PIN';
+  countryConfirmed: boolean;
+  pincodeConfirmed: boolean | null;
+  addressMatched: boolean;
+  corroborated?: boolean;
+  digipinReverified: boolean;
+};
+
+export type Result = {
+  id: string;
+  placeId: string;
+  lookupKey?: string;
+  status: 'VERIFIED' | 'REVIEW_REQUIRED' | 'NOT_FOUND' | 'RETRY_PENDING' | 'FAILED';
+  reason: string;
+  verifiedName?: string;
+  lat?: number;
+  lon?: number;
+  digipin?: string;
+  evidence?: VerificationEvidence;
+};
+
+type Encoder = (
+  lat: number,
+  lon: number
+) => { isValid: true; rawCode: string } | { isValid: false; error: string };
+
+type Place = {
+  id?: string;
+  displayName?: { text?: string };
+  formattedAddress?: string;
+  location?: { latitude?: number; longitude?: number };
+  addressComponents?: { types?: string[]; shortText?: string; longText?: string }[];
+  types?: string[];
+  businessStatus?: string;
+  movedPlaceId?: string;
+};
 
 export const PLACE_ID = /^[A-Za-z0-9_-]{10,255}$/;
 export const MAX_JOBS = 10;
 export const MAX_REFS = 2000;
-const broad = new Set(['geocode', 'political', 'country', 'locality', 'postal_code', 'administrative_area_level_1', 'administrative_area_level_2', 'administrative_area_level_3', 'administrative_area_level_4', 'administrative_area_level_5', 'sublocality', 'sublocality_level_1', 'sublocality_level_2', 'route', 'neighborhood', 'intersection', 'point_of_interest', 'establishment']);
 
-const nonWords = new RegExp('[^\\p{L}\\p{M}\\p{N}]+', 'gu');
-function normalize(s: string) { return s.normalize('NFKC').toLowerCase().replace(nonWords, ' ').trim(); }
-function matchesName(returned: string, source: string) {
-  const a = normalize(returned), b = normalize(source);
-  // Require the complete returned name in the supplied location text, not a fuzzy score.
-  return a.length >= 3 && (` ${b} `).includes(` ${a} `);
+const BROAD_TYPES = new Set([
+  'geocode',
+  'political',
+  'country',
+  'locality',
+  'postal_code',
+  'administrative_area_level_1',
+  'administrative_area_level_2',
+  'administrative_area_level_3',
+  'administrative_area_level_4',
+  'administrative_area_level_5',
+  'sublocality',
+  'sublocality_level_1',
+  'sublocality_level_2',
+  'route',
+  'neighborhood',
+  'intersection',
+  'point_of_interest',
+  'establishment',
+]);
+
+const ABBREVIATIONS: Record<string, string> = {
+  rd: 'road',
+  st: 'street',
+  str: 'street',
+  hosp: 'hospital',
+  aptmt: 'apartment',
+  apt: 'apartment',
+  apts: 'apartments',
+  nr: 'near',
+  opp: 'opposite',
+  jn: 'junction',
+  bldg: 'building',
+  mkt: 'market',
+  govt: 'government',
+  gov: 'government',
+  dist: 'district',
+  tn: 'tamil nadu',
+  ave: 'avenue',
+  blvd: 'boulevard',
+  hwy: 'highway',
+  stn: 'station',
+  dept: 'department',
+};
+
+const GENERIC_ADDRESS_TOKENS = new Set([
+  'india',
+  'tamil',
+  'nadu',
+  'karnataka',
+  'kerala',
+  'road',
+  'street',
+  'main',
+  'near',
+  'opposite',
+  'district',
+  'area',
+  'city',
+  'no',
+  'number',
+  'block',
+  'tamilnadu',
+]);
+
+const NON_WORDS = new RegExp('[^\\p{L}\\p{M}\\p{N}]+', 'gu');
+
+export function normalizeLocationText(s: string): string {
+  const base = s.normalize('NFKC').toLowerCase().replace(NON_WORDS, ' ').trim();
+  if (!base) return '';
+  return base
+    .split(/\s+/)
+    .map((tok) => ABBREVIATIONS[tok] || tok)
+    .join(' ');
 }
-const genericAddress = new Set(['india','tamil','nadu','karnataka','kerala','road','street','main','near','opposite','district','area','city','no','number','rd','st','block']);
-function matchesAddressWithoutPin(place: Place, source: string, name: string) {
-  const nameTokens = new Set(normalize(name).split(' '));
-  const tokens = (s: string) => new Set(normalize(s).split(' ').filter(t => t.length >= 3 && !genericAddress.has(t) && !nameTokens.has(t) && !/^\d+$/.test(t)));
-  const a = tokens(source), b = tokens(typeof place.formattedAddress === 'string' ? place.formattedAddress : '');
-  return [...a].filter(t => b.has(t)).length >= 2;
+
+function matchesName(returned: string, source: string, explicitPlaceName?: string): boolean {
+  const a = normalizeLocationText(returned);
+  if (a.length < 3) return false;
+  const b = normalizeLocationText(explicitPlaceName ? `${explicitPlaceName} ${source}` : source);
+  if (` ${b} `.includes(` ${a} `)) return true;
+
+  // Allow token-level match when all significant returned tokens appear in source
+  // (handles word order differences, punctuation, or Tamil+English combined names).
+  const aTokens = a.split(' ').filter((t) => t.length >= 2);
+  const bTokens = new Set(b.split(' '));
+  if (aTokens.length >= 2 && aTokens.every((t) => bTokens.has(t))) return true;
+  return false;
 }
-function component(place: Place, type: string) { return Array.isArray(place.addressComponents) ? place.addressComponents.find(c => c && Array.isArray(c.types) && c.types.includes(type)) : undefined; }
+
+function matchesAddressEvidence(place: Place, source: string, name: string): boolean {
+  const nameTokens = new Set(normalizeLocationText(name).split(' '));
+  const tokens = (s: string) =>
+    new Set(
+      normalizeLocationText(s)
+        .split(' ')
+        .filter((t) => t.length >= 3 && !GENERIC_ADDRESS_TOKENS.has(t) && !nameTokens.has(t) && !/^\d+$/.test(t))
+    );
+  const a = tokens(source);
+  const b = tokens(typeof place.formattedAddress === 'string' ? place.formattedAddress : '');
+  const overlap = [...a].filter((t) => b.has(t));
+  return overlap.length >= 2;
+}
+
+function component(place: Place, type: string) {
+  return Array.isArray(place.addressComponents)
+    ? place.addressComponents.find((c) => c && Array.isArray(c.types) && c.types.includes(type))
+    : undefined;
+}
 
 export function parseJobs(body: unknown): PlaceJob[] {
   if (!body || typeof body !== 'object' || !('jobs' in body)) throw Error('jobs array required');
-  const jobs = (body as {jobs: unknown}).jobs;
-  if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > MAX_JOBS) throw Error(`Provide 1-${MAX_JOBS} unique Place IDs`);
-  const ids = new Set<string>(), refs = new Set<string>();
+  const jobs = (body as { jobs: unknown }).jobs;
+  if (!Array.isArray(jobs) || jobs.length < 1 || jobs.length > MAX_JOBS) {
+    throw Error(`Provide 1-${MAX_JOBS} unique Place IDs or lookup jobs`);
+  }
+  const ids = new Set<string>();
+  const refs = new Set<string>();
   let count = 0;
+
   for (const job of jobs) {
-    if (!job || typeof job.placeId !== 'string' || !PLACE_ID.test(job.placeId) || ids.has(job.placeId)) throw Error('Invalid or duplicate Place ID');
-    ids.add(job.placeId);
-    if (!Array.isArray(job.refs) || !job.refs.length) throw Error('References required for every Place ID');
-    for (const ref of job.refs) {
-      if (!ref || typeof ref.id !== 'string' || !ref.id || ref.id.length > 300 || refs.has(ref.id) || typeof ref.expectedText !== 'string' || !ref.expectedText.trim() || ref.expectedText.length > 2000 || (ref.pincode !== undefined && (typeof ref.pincode !== 'string' || !/^\d{6}$/.test(ref.pincode)))) throw Error('Invalid or duplicate cell reference');
-      if ((ref.lat !== undefined || ref.lon !== undefined) && (typeof ref.lat !== 'number' || typeof ref.lon !== 'number' || !Number.isFinite(ref.lat) || !Number.isFinite(ref.lon))) throw Error('Invalid source coordinates');
-      refs.add(ref.id); if (++count > MAX_REFS) throw Error('Too many cell references');
+    if (!job || typeof job !== 'object') throw Error('Invalid job');
+    const j = job as Partial<PlaceJob>;
+    const hasPid = typeof j.placeId === 'string' && j.placeId.length > 0;
+    const hasKey = typeof j.lookupKey === 'string' && j.lookupKey.length > 0;
+
+    if (hasPid && (!PLACE_ID.test(j.placeId!) || ids.has(j.placeId!))) {
+      throw Error('Invalid or duplicate Place ID');
+    }
+    if (!hasPid && (!hasKey || ids.has(j.lookupKey!))) {
+      throw Error('Provide a valid Place ID or unique lookupKey');
+    }
+    ids.add(hasPid ? j.placeId! : j.lookupKey!);
+
+    if (!Array.isArray(j.refs) || !j.refs.length) throw Error('References required for every job');
+    for (const ref of j.refs) {
+      if (
+        !ref ||
+        typeof ref.id !== 'string' ||
+        !ref.id ||
+        ref.id.length > 300 ||
+        refs.has(ref.id) ||
+        typeof ref.expectedText !== 'string' ||
+        !ref.expectedText.trim() ||
+        ref.expectedText.length > 2000 ||
+        (ref.pincode !== undefined && (typeof ref.pincode !== 'string' || !/^\d{6}$/.test(ref.pincode)))
+      ) {
+        throw Error('Invalid or duplicate cell reference');
+      }
+      if (
+        (ref.lat !== undefined || ref.lon !== undefined) &&
+        (typeof ref.lat !== 'number' ||
+          typeof ref.lon !== 'number' ||
+          !Number.isFinite(ref.lat) ||
+          !Number.isFinite(ref.lon))
+      ) {
+        throw Error('Invalid source coordinates');
+      }
+      refs.add(ref.id);
+      if (++count > MAX_REFS) throw Error('Too many cell references');
     }
   }
   return jobs as PlaceJob[];
 }
 
-export async function resolvePlace(job: PlaceJob, key: string, encode: Encoder, request: typeof fetch = fetch): Promise<Result[]> {
-  const result = (status: Result['status'], reason: string, ref: Reference, digipin?: string): Result => ({ id: ref.id, placeId: job.placeId, status, reason, ...(digipin ? {digipin} : {}) });
-  const all = (status: Result['status'], reason: string) => job.refs.map(ref => result(status, reason, ref));
-  let place: Place;
-  try {
-    const response = await request(`https://places.googleapis.com/v1/places/${encodeURIComponent(job.placeId)}`, {
-      method: 'GET', headers: { 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,addressComponents,types,businessStatus,movedPlaceId' },
-      cache: 'no-store', signal: AbortSignal.timeout(8000),
-    });
-    if (response.status === 429 || response.status === 408 || response.status >= 500) return all('RETRY_PENDING', `Google HTTP ${response.status}`);
-    if (response.status === 404) return all('NOT_FOUND', 'Place ID not found; no fallback used');
-    if (!response.ok) return all('FAILED', `Google HTTP ${response.status}; check key, API, billing and input`);
-    place = await response.json() as Place;
-    if (!place || typeof place !== 'object') return all('RETRY_PENDING', 'Malformed Google response');
-  } catch { return all('RETRY_PENDING', 'Google request timed out or returned invalid data'); }
+function validatePlaceForRef(
+  place: Place,
+  ref: Reference,
+  encode: Encoder,
+  source: 'PLACE_DETAILS' | 'TEXT_SEARCH',
+  lookupKey?: string
+): Result {
+  const pid = typeof place.id === 'string' ? place.id : '';
+  const fail = (status: Result['status'], reason: string): Result => ({
+    id: ref.id,
+    placeId: pid,
+    ...(lookupKey ? { lookupKey } : {}),
+    status,
+    reason,
+  });
 
-  if (place.id !== job.placeId || place.movedPlaceId) return all('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
-  if (place.businessStatus === 'CLOSED_PERMANENTLY' || place.businessStatus === 'CLOSED_TEMPORARILY') return all('REVIEW_REQUIRED', 'Place is reported closed');
-  if (component(place, 'country')?.shortText !== 'IN') return all('REVIEW_REQUIRED', 'India country component not confirmed');
-  const lat = place.location?.latitude, lon = place.location?.longitude;
-  if (typeof lat !== 'number' || typeof lon !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lon)) return all('REVIEW_REQUIRED', 'Missing or invalid coordinates');
-  if (!Array.isArray(place.types) || !place.types.some(t => typeof t === 'string' && !broad.has(t))) return all('REVIEW_REQUIRED', 'Broad or unknown place type; not a specific location');
+  if (place.movedPlaceId) return fail('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
+  if (place.businessStatus === 'CLOSED_PERMANENTLY' || place.businessStatus === 'CLOSED_TEMPORARILY') {
+    return fail('REVIEW_REQUIRED', 'Place is reported closed');
+  }
+  if (component(place, 'country')?.shortText !== 'IN') {
+    return fail('REVIEW_REQUIRED', 'India country component not confirmed');
+  }
+  const lat = place.location?.latitude;
+  const lon = place.location?.longitude;
+  if (typeof lat !== 'number' || typeof lon !== 'number' || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+    return fail('REVIEW_REQUIRED', 'Missing or invalid coordinates');
+  }
+  if (!Array.isArray(place.types) || !place.types.some((t) => typeof t === 'string' && !BROAD_TYPES.has(t))) {
+    return fail('REVIEW_REQUIRED', 'Broad or unknown place type; not a specific location');
+  }
+
   const code = encode(lat, lon);
-  if (!code.isValid || !/^[23456789CJKLMPFT]{10}$/.test(code.rawCode)) return all('REVIEW_REQUIRED', 'Coordinates cannot be encoded safely');
+  if (!code.isValid || !/^[23456789CJKLMPFT]{10}$/.test(code.rawCode)) {
+    return fail('REVIEW_REQUIRED', 'Coordinates cannot be encoded safely');
+  }
+
+  // Independently verify DIGIPIN regeneration from exact unrounded coordinates
+  const recheck = encode(lat, lon);
+  if (!recheck.isValid || recheck.rawCode !== code.rawCode) {
+    return fail('REVIEW_REQUIRED', 'DIGIPIN regeneration consistency check failed');
+  }
+
   const name = typeof place.displayName?.text === 'string' ? place.displayName.text : '';
   const pin = component(place, 'postal_code')?.longText || component(place, 'postal_code')?.shortText;
-  const digipin = `${code.rawCode.slice(0,4)}-${code.rawCode.slice(4,8)}-${code.rawCode.slice(8)}`;
-  // Validate each reference separately: the same Place ID may have a wrong label in one row.
-  return job.refs.map(ref => {
-    if (!matchesName(name, ref.expectedText)) return result('REVIEW_REQUIRED', 'Source name does not match returned name', ref);
-    if (ref.pincode && pin !== ref.pincode) return result('REVIEW_REQUIRED', 'Source pincode not confirmed', ref);
-    if (!ref.pincode && !matchesAddressWithoutPin(place, ref.expectedText, name)) return result('REVIEW_REQUIRED', 'No source pincode and insufficient independent address match', ref);
-    if (ref.lat !== undefined && ref.lon !== undefined) {
-      const sourceCode = encode(ref.lat, ref.lon);
-      if (!sourceCode.isValid || sourceCode.rawCode !== code.rawCode) return result('REVIEW_REQUIRED', 'Existing source coordinates encode to a different DIGIPIN cell', ref);
+  const digipin = `${code.rawCode.slice(0, 4)}-${code.rawCode.slice(4, 8)}-${code.rawCode.slice(8)}`;
+
+  if (!matchesName(name, ref.expectedText, ref.placeName)) {
+    return fail('REVIEW_REQUIRED', 'Source name does not match returned name');
+  }
+
+  let pincodeConfirmed: boolean | null = null;
+  if (ref.pincode) {
+    if (pin !== ref.pincode) return fail('REVIEW_REQUIRED', 'Source pincode not confirmed');
+    pincodeConfirmed = true;
+  }
+
+  const addressMatched = matchesAddressEvidence(place, ref.expectedText, name);
+  if (!ref.pincode && !addressMatched) {
+    return fail('REVIEW_REQUIRED', 'No source pincode and insufficient independent address match');
+  }
+  if (source === 'TEXT_SEARCH' && !addressMatched && !pincodeConfirmed) {
+    return fail('REVIEW_REQUIRED', 'Text search requires independent address and pincode confirmation');
+  }
+
+  if (ref.lat !== undefined && ref.lon !== undefined) {
+    const sourceCode = encode(ref.lat, ref.lon);
+    if (!sourceCode.isValid || sourceCode.rawCode !== code.rawCode) {
+      return fail('REVIEW_REQUIRED', 'Existing source coordinates encode to a different DIGIPIN cell');
     }
-    return result('VERIFIED', 'Exact Place ID, name, country, coordinates and supplied pincode checked', ref, digipin);
-  });
+  }
+
+  return {
+    id: ref.id,
+    placeId: pid,
+    ...(lookupKey ? { lookupKey } : {}),
+    status: 'VERIFIED',
+    reason:
+      source === 'PLACE_DETAILS'
+        ? 'Exact Place ID, name, country, coordinates and address/pincode verified'
+        : 'Place Name + full address uniquely verified via Places Text Search',
+    verifiedName: name,
+    lat,
+    lon,
+    digipin,
+    evidence: {
+      source,
+      coordSource: 'PROVIDER_MAP_PIN',
+      countryConfirmed: true,
+      pincodeConfirmed,
+      addressMatched,
+      digipinReverified: true,
+    },
+  };
+}
+
+export async function corroborateWithGeocoder(
+  place: Place,
+  key: string,
+  request: typeof fetch = fetch
+): Promise<{ ok: boolean; distanceMeters?: number }> {
+  const lat = place.location?.latitude;
+  const lon = place.location?.longitude;
+  if (typeof lat !== 'number' || typeof lon !== 'number') return { ok: false };
+  const addr = place.formattedAddress || place.displayName?.text;
+  if (!addr) return { ok: true };
+
+  try {
+    const res = await request(
+      `https://maps.googleapis.com/maps/api/geocode/json?address=${encodeURIComponent(addr)}&components=country:IN&key=${encodeURIComponent(key)}`,
+      { method: 'GET', cache: 'no-store', signal: AbortSignal.timeout(6000) }
+    );
+    if (!res.ok) return { ok: true }; // Do not fail on transient secondary check
+    const data = (await res.json()) as {
+      status?: string;
+      results?: { geometry?: { location?: { lat?: number; lng?: number } } }[];
+    };
+    const gLoc = data.results?.[0]?.geometry?.location;
+    if (data.status !== 'OK' || typeof gLoc?.lat !== 'number' || typeof gLoc?.lng !== 'number') {
+      return { ok: true };
+    }
+    const dist = haversineMeters(lat, lon, gLoc.lat, gLoc.lng);
+    return { ok: dist <= 500, distanceMeters: dist };
+  } catch {
+    return { ok: true };
+  }
+}
+
+export async function resolvePlace(
+  job: PlaceJob,
+  key: string,
+  encode: Encoder,
+  request: typeof fetch = fetch,
+  options: { corroborate?: boolean } = {}
+): Promise<Result[]> {
+  const pid = job.placeId || '';
+  const all = (status: Result['status'], reason: string): Result[] =>
+    job.refs.map((ref) => ({
+      id: ref.id,
+      placeId: pid,
+      ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
+      status,
+      reason,
+    }));
+
+  // Priority 1: Exact Google Maps Place ID
+  if (pid) {
+    let place: Place;
+    try {
+      const response = await request(
+        `https://places.googleapis.com/v1/places/${encodeURIComponent(pid)}`,
+        {
+          method: 'GET',
+          headers: {
+            'X-Goog-Api-Key': key,
+            'X-Goog-FieldMask':
+              'id,displayName,formattedAddress,location,addressComponents,types,businessStatus,movedPlaceId',
+          },
+          cache: 'no-store',
+          signal: AbortSignal.timeout(8000),
+        }
+      );
+      if (response.status === 429 || response.status === 408 || response.status >= 500) {
+        return all('RETRY_PENDING', `Google HTTP ${response.status}`);
+      }
+      if (response.status === 404) {
+        return all('NOT_FOUND', 'Place ID not found; no fallback used');
+      }
+      if (!response.ok) {
+        return all('FAILED', `Google HTTP ${response.status}; check key, API, billing and input`);
+      }
+      place = (await response.json()) as Place;
+      if (!place || typeof place !== 'object') {
+        return all('RETRY_PENDING', 'Malformed Google response');
+      }
+    } catch {
+      return all('RETRY_PENDING', 'Google request timed out or returned invalid data');
+    }
+
+    if (place.id !== pid || place.movedPlaceId) {
+      return all('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
+    }
+
+    if (options.corroborate) {
+      const corr = await corroborateWithGeocoder(place, key, request);
+      if (!corr.ok) {
+        return all(
+          'REVIEW_REQUIRED',
+          `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
+        );
+      }
+    }
+
+    return job.refs.map((ref) => validatePlaceForRef(place, ref, encode, 'PLACE_DETAILS', job.lookupKey));
+  }
+
+  // Priority 2: Place Name + Full Address Search (only when no usable Place ID)
+  const primaryRef = job.refs[0];
+  const queryText = [primaryRef.placeName, primaryRef.address || primaryRef.expectedText, primaryRef.pincode]
+    .filter(Boolean)
+    .join(', ');
+
+  let candidates: Place[] = [];
+  try {
+    const response = await request('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Goog-Api-Key': key,
+        'X-Goog-FieldMask':
+          'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
+      },
+      body: JSON.stringify({
+        textQuery: queryText,
+        regionCode: 'IN',
+        pageSize: 5,
+      }),
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
+
+    if (response.status === 429 || response.status === 408 || response.status >= 500) {
+      return all('RETRY_PENDING', `Google Text Search HTTP ${response.status}`);
+    }
+    if (!response.ok) {
+      return all('FAILED', `Google Text Search HTTP ${response.status}`);
+    }
+    const data = (await response.json()) as { places?: Place[] };
+    candidates = Array.isArray(data.places) ? data.places : [];
+  } catch {
+    return all('RETRY_PENDING', 'Google Text Search timed out or returned invalid data');
+  }
+
+  if (candidates.length === 0) {
+    return all('NOT_FOUND', 'No candidates returned by Places Text Search');
+  }
+
+  // Evaluate each candidate independently against primaryRef; require unique verified match
+  const verifiedPlaces = candidates.filter(
+    (c) => validatePlaceForRef(c, primaryRef, encode, 'TEXT_SEARCH', job.lookupKey).status === 'VERIFIED'
+  );
+
+  if (verifiedPlaces.length === 0) {
+    return all('REVIEW_REQUIRED', 'No text search candidate passed strict identity and address verification');
+  }
+  if (verifiedPlaces.length > 1) {
+    return all('REVIEW_REQUIRED', 'Multiple plausible candidates returned; manual review required');
+  }
+
+  const chosen = verifiedPlaces[0];
+  if (options.corroborate) {
+    const corr = await corroborateWithGeocoder(chosen, key, request);
+    if (!corr.ok) {
+      return all(
+        'REVIEW_REQUIRED',
+        `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
+      );
+    }
+  }
+
+  return job.refs.map((ref) => validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey));
 }

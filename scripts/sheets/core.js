@@ -25,8 +25,9 @@ var DigiSheet = (function () {
     for(let i=0;i<Math.min(values.length,12);i++) if((values[i]||[]).some(v=>label(v)==='NAME OF THE VENUE')) candidates.push(i);
     if(candidates.length!==1) throw Error('Venue header not uniquely detected');
     const top=candidates[0], h=values[top];
-    const venue={category:'VENUE',name:uniqueHeader(h,'NAME OF THE VENUE'),address:uniqueHeader(h,'ADDRESS'),link:uniqueHeader(h,'LOCATION'),pin:uniqueHeader(h,'PINCODE'),target:uniqueHeader(h,'DIGIPIN')};
-    if(!['LATITUDE','LATIITUDE'].includes(label(h[venue.target-2])) || !['LONGITUDE','LONGTITUDE'].includes(label(h[venue.target-1]))) throw Error('Venue coordinates not adjacent to DIGIPIN');
+    const target=uniqueHeader(h,'DIGIPIN');
+    const venue={category:'VENUE',name:uniqueHeader(h,'NAME OF THE VENUE'),address:uniqueHeader(h,'ADDRESS'),link:uniqueHeader(h,'LOCATION'),pin:uniqueHeader(h,'PINCODE'),latCol:target-2,lonCol:target-1,target};
+    if(!['LATITUDE','LATIITUDE'].includes(label(h[venue.latCol])) || !['LONGITUDE','LONGTITUDE'].includes(label(h[venue.lonCol]))) throw Error('Venue coordinates not adjacent to DIGIPIN');
     const subRows=[];
     for(let i=top+1;i<Math.min(top+7,values.length);i++) if((values[i]||[]).filter(v=>label(v)==='DIGIPIN').length===28) subRows.push(i);
     if(subRows.length!==1) throw Error('Expected 28 facility DIGIPIN headers on a single detail-header row');
@@ -40,7 +41,7 @@ var DigiSheet = (function () {
       if(!categories.includes(category) || seen.has(category)) throw Error('Unexpected/duplicate facility header '+category+' at '+col(i));
       if(category==='NAME' && label(row[name-1])!=='HOSPITAL TYPE') throw Error('Hospital name header is ambiguous');
       seen.add(category);
-      groups.push({category:category==='NAME'?'HOSPITAL':category,name,link:i-4,target:i});
+      groups.push({category:category==='NAME'?'HOSPITAL':category,name,link:i-4,latCol:i-2,lonCol:i-1,target:i});
     });
     if(groups.length!==29 || seen.size!==28 || new Set(groups.map(g=>g.target)).size!==29) throw Error('29 unique DIGIPIN columns required');
     return {headerRow:top+1,dataStart:sub+1,groups};
@@ -58,23 +59,28 @@ var DigiSheet = (function () {
         const address=g.address===undefined?'':clean(cell(values,r,g.address));
         const link=clean(cell(values,r,g.link)), linkFormula=clean(cell(formulas,r,g.link));
         const existing=clean(cell(values,r,g.target)), targetFormula=clean(cell(formulas,r,g.target));
-        const lat=clean(cell(values,r,g.target-2)), lon=clean(cell(values,r,g.target-1));
+        const lat=clean(cell(values,r,g.latCol)), latFormula=clean(cell(formulas,r,g.latCol));
+        const lon=clean(cell(values,r,g.lonCol)), lonFormula=clean(cell(formulas,r,g.lonCol));
         const expectedText=[name,address].filter(present).join(', ');
         const explicitPin=g.pin===undefined?'':clean(cell(values,r,g.pin));
         const pins=[...new Set((expectedText.match(/\b\d{6}\b/g)||[]))];
         const pincode=/^\d{6}$/.test(explicitPin)?explicitPin:pins.length===1?pins[0]:undefined;
         const pid=placeId(link,linkFormula);
-        const a1=col(g.target)+(r+1), id=sheet+'!'+a1;
-        const fingerprint=JSON.stringify([g.category,name,address,link,linkFormula,explicitPin,lat,lon,existing,targetFormula]);
-        let status='PENDING',reason='';
-        if(targetFormula){status='EXISTING_FORMULA';reason='Target contains a formula; preserved';}
-        else if(existing!==''){status=rawCodeValid(existing)?'EXISTING_UNVALIDATED':'EXISTING_INVALID';reason='Existing target preserved; no independent location validation';}
+        const latA1=col(g.latCol)+(r+1), lonA1=col(g.lonCol)+(r+1), a1=col(g.target)+(r+1), id=sheet+'!'+a1;
+        const fingerprint=JSON.stringify([g.category,name,address,link,linkFormula,explicitPin,lat,latFormula,lon,lonFormula,existing,targetFormula]);
+        const hasAnyFormula=Boolean(targetFormula||latFormula||lonFormula);
+        const hasLat=lat!=='', hasLon=lon!=='', hasPin=existing!=='';
+        const coordsValid=hasLat&&hasLon&&Number.isFinite(Number(lat))&&Number.isFinite(Number(lon));
+        let status='PENDING',reason='',needsLat=!hasLat,needsLon=!hasLon,needsDigipin=!hasPin;
+        if(hasAnyFormula){status='EXISTING_FORMULA';reason='Target Lat/Lon/DIGIPIN contains a formula; preserved';needsLat=false;needsLon=false;needsDigipin=false;}
+        else if(hasPin){status=rawCodeValid(existing)?'EXISTING_UNVALIDATED':'EXISTING_INVALID';reason='Existing target preserved; no independent location validation';needsLat=false;needsLon=false;needsDigipin=false;}
         else if(orphan){status='REVIEW_REQUIRED';reason='Row has data but no venue name';}
         else if(![name,address,link,linkFormula,lat,lon].some(present)){status='MISSING_LOCATION';reason='No source location in this group';}
-        else if(!pid||!expectedText){status='REVIEW_REQUIRED';reason='Missing usable Place ID or source name';}
-        else if((lat||lon)&&(!lat||!lon||!Number.isFinite(Number(lat))||!Number.isFinite(Number(lon)))){status='REVIEW_REQUIRED';reason='Incomplete or invalid source coordinates';}
+        else if(hasLat!==hasLon || (hasLat&&!coordsValid)){status='REVIEW_REQUIRED';reason='Incomplete or invalid source coordinates';}
+        else if(!pid&&!expectedText){status='REVIEW_REQUIRED';reason='Missing usable Place ID or source name';}
+        else if(!pid&&expectedText){status='REVIEW_REQUIRED';reason='Missing usable Place ID or source name';}
         else if(pins.length>1 || (pincode && pins.length && !pins.includes(pincode))){status='REVIEW_REQUIRED';reason='Conflicting or multiple source pincodes';}
-        entries.push({id,row:r+1,column:g.target+1,a1,category:g.category,placeId:pid,expectedText,pincode,status,reason,fingerprint,...(lat&&lon&&Number.isFinite(Number(lat))&&Number.isFinite(Number(lon))?{lat:Number(lat),lon:Number(lon)}:{})});
+        entries.push({id,sheet,row:r+1,column:g.target+1,latCol:g.latCol+1,lonCol:g.lonCol+1,latA1,lonA1,a1,category:g.category,placeName:name,address,placeId:pid,expectedText,pincode,status,reason,needsLat,needsLon,needsDigipin,existingDigipin:hasPin?existing:'',fingerprint,...(coordsValid?{lat:Number(lat),lon:Number(lon)}:{})});
       }
     }
     return {sheet,layout,entries,orphanRows,blankRows};
@@ -82,26 +88,29 @@ var DigiSheet = (function () {
   function jobs(entries) {
     const byId=new Map();
     for(const e of entries){if(!['PENDING','RETRY_PENDING'].includes(e.status))continue;
-      if(!byId.has(e.placeId))byId.set(e.placeId,{placeId:e.placeId,refs:[]});
-      byId.get(e.placeId).refs.push({id:e.id,expectedText:e.expectedText,...(e.pincode?{pincode:e.pincode}:{}),...(e.lat!==undefined&&e.lon!==undefined?{lat:e.lat,lon:e.lon}:{})});}
+      const key=e.placeId||('TEXT:'+e.expectedText.toLowerCase());
+      if(!byId.has(key))byId.set(key,e.placeId?{placeId:e.placeId,refs:[]}:{lookupKey:key,refs:[]});
+      byId.get(key).refs.push({id:e.id,expectedText:e.expectedText,...(e.placeName?{placeName:e.placeName}:{}),...(e.address?{address:e.address}:{}),...(e.pincode?{pincode:e.pincode}:{}),...(e.lat!==undefined&&e.lon!==undefined?{lat:e.lat,lon:e.lon}:{})});}
     return [...byId.values()];
   }
   function checkResponse(batch, body) {
     const expected=new Map();
-    for(const job of batch)for(const ref of job.refs){if(expected.has(ref.id))throw Error('Duplicate requested cell');expected.set(ref.id,job.placeId);}
+    for(const job of batch)for(const ref of job.refs){if(expected.has(ref.id))throw Error('Duplicate requested cell');expected.set(ref.id,job.placeId||job.lookupKey||'');}
     if(!body||!Array.isArray(body.results)||body.references!==expected.size||body.uniquePlaceIds!==batch.length||body.results.length!==expected.size)throw Error('Incomplete API response; no cells from batch may be written');
     const seen=new Set();
     for(const r of body.results){
-      if(!r||!expected.has(r.id)||expected.get(r.id)!==r.placeId||seen.has(r.id)||!['VERIFIED','REVIEW_REQUIRED','NOT_FOUND','RETRY_PENDING','FAILED'].includes(r.status)) throw Error('Mismatched API response; no cells from batch may be written');
+      const exp=expected.get(r&&r.id);
+      if(!r||exp===undefined||(r.placeId!==exp&&r.lookupKey!==exp)||seen.has(r.id)||!['VERIFIED','REVIEW_REQUIRED','NOT_FOUND','RETRY_PENDING','FAILED'].includes(r.status)) throw Error('Mismatched API response; no cells from batch may be written');
       if(r.status==='VERIFIED'&&!codeValid(r.digipin))throw Error('Invalid verified DIGIPIN in response');
-      if(r.status!=='VERIFIED'&&r.digipin)throw Error('Unverified response must not contain a DIGIPIN');
+      if(r.status==='VERIFIED'&&((r.lat!==undefined&&!Number.isFinite(r.lat))||(r.lon!==undefined&&!Number.isFinite(r.lon))))throw Error('Invalid verified coordinates in response');
+      if(r.status!=='VERIFIED'&&(r.digipin||r.lat!==undefined||r.lon!==undefined))throw Error('Unverified response must not contain coordinates or DIGIPIN');
       seen.add(r.id);
     }
     return body.results;
   }
   function summary(entries) {
     const statuses={}; for(const e of entries) statuses[e.status]=(statuses[e.status]||0)+1;
-    return {total:entries.length,accounted:Object.values(statuses).reduce((a,b)=>a+b,0),uniquePendingPlaceIds:jobs(entries).length,statuses};
+    return {total:entries.length,totalTargetCells:entries.length*3,accounted:Object.values(statuses).reduce((a,b)=>a+b,0),uniquePendingPlaceIds:jobs(entries).length,statuses};
   }
   return {detect,scan,jobs,checkResponse,summary,codeValid};
 })();

@@ -102,9 +102,16 @@ function digipinResume(){
         if(e.category!==a.r[1]||e.placeId!==a.r[2]||digipinDigest_(e.fingerprint)!==a.r[7]){update(a,'REVIEW_REQUIRED','Source or target changed during resolution','',n);continue;}
         if(result.status!=='VERIFIED'){update(a,result.status==='RETRY_PENDING'&&n>=3?'FAILED':result.status,result.reason,'',n);continue;}
         const target=sheet.getRange(e.row,e.column);
-        if(target.getFormula()||target.getValue()!==''||!DigiSheet.codeValid(result.digipin)){update(a,'REVIEW_REQUIRED','Target no longer blank or invalid result','',n);continue;}
-        target.setValue(result.digipin);SpreadsheetApp.flush();
-        if(target.getDisplayValue()!==result.digipin)throw Error('Write verification failed at '+a1);
+        const latCell=sheet.getRange(e.row,e.latCol);
+        const lonCell=sheet.getRange(e.row,e.lonCol);
+        if(e.needsDigipin&&(target.getFormula()||target.getValue()!==''||!DigiSheet.codeValid(result.digipin))){update(a,'REVIEW_REQUIRED','Target DIGIPIN no longer blank or invalid result','',n);continue;}
+        if(e.needsLat&&(latCell.getFormula()||latCell.getValue()!==''||typeof result.lat!=='number')){update(a,'REVIEW_REQUIRED','Target Latitude no longer blank or invalid result','',n);continue;}
+        if(e.needsLon&&(lonCell.getFormula()||lonCell.getValue()!==''||typeof result.lon!=='number')){update(a,'REVIEW_REQUIRED','Target Longitude no longer blank or invalid result','',n);continue;}
+        if(e.needsLat)latCell.setValue(result.lat);
+        if(e.needsLon)lonCell.setValue(result.lon);
+        if(e.needsDigipin)target.setValue(result.digipin);
+        SpreadsheetApp.flush();
+        if(e.needsDigipin&&target.getDisplayValue()!==result.digipin)throw Error('Write verification failed at '+a1);
         update(a,'APPLIED',result.reason,result.digipin,n);
       }
     }
