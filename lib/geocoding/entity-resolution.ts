@@ -7,6 +7,7 @@
 
 export interface EntityPlace {
   id?: string;
+  osmKey?: string;
   displayName?: { text?: string };
   formattedAddress?: string;
   location?: { latitude?: number; longitude?: number };
@@ -260,8 +261,13 @@ export function tokenOverlapScore(a: string, b: string): number {
 
 export function mergeDuplicateCandidates(candidates: EntityPlace[]): EntityPlace[] {
   const byId = new Map<string, EntityPlace>();
+  const seenOsm = new Set<string>();
   for (const c of candidates) {
     if (!c || typeof c.id !== 'string' || !c.id) continue;
+    if (c.osmKey) {
+      if (seenOsm.has(c.osmKey)) continue;
+      seenOsm.add(c.osmKey);
+    }
     if (!byId.has(c.id)) byId.set(c.id, c);
   }
   return [...byId.values()];

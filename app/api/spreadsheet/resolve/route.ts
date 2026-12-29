@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { timingSafeEqual } from 'node:crypto';
-import { parseJobs, resolvePlace, type Result } from '@/lib/geocoding/strict-place';
+import { parseJobs, resolvePlace, type ProviderRequestCounts, type Result } from '@/lib/geocoding/strict-place';
 import { generateDigipin } from '@/lib/digipin/digipin';
+import { locationIQRateLimiter } from '@/lib/geocoding/locationiq';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -26,15 +27,37 @@ export async function POST(request: NextRequest) {
     if (raw.length > 1_000_000) return reply({error:'Request too large'}, 413);
     jobs = parseJobs(JSON.parse(raw));
   } catch (error) { return reply({ error: error instanceof Error ? error.message : 'Invalid request' }, 400); }
+  const geoapifyKey = process.env.GEOAPIFY_API_KEY?.trim() || undefined;
+  const locationiqKey = process.env.LOCATIONIQ_API_KEY?.trim() || undefined;
+
   const results: Result[] = [];
+  const providerRequests: ProviderRequestCounts = { google: 0, geoapify: 0, locationiq: 0 };
   // Small bounded concurrency; transient failures are retried by the client with backoff.
   for (let i = 0; i < jobs.length; i += 3) {
     const chunk = await Promise.all(
       jobs.slice(i, i + 3).map((job) =>
-        resolvePlace(job, key, generateDigipin, fetch, { autoCorrectLinks: true })
+        resolvePlace(job, key, generateDigipin, fetch, {
+          autoCorrectLinks: true,
+          geoapifyKey,
+          locationiqKey,
+        })
       )
     );
-    results.push(...chunk.flat());
+    for (const jobRes of chunk) {
+      const c = jobRes[0]?.providerRequests;
+      if (c) {
+        providerRequests.google += c.google;
+        providerRequests.geoapify += c.geoapify;
+        providerRequests.locationiq += c.locationiq;
+      }
+      results.push(...jobRes);
+    }
   }
-  return reply({ uniquePlaceIds: jobs.length, references: jobs.reduce((n, j) => n + j.refs.length, 0), results });
+  return reply({
+    uniquePlaceIds: jobs.length,
+    references: jobs.reduce((n, j) => n + j.refs.length, 0),
+    providerRequests,
+    locationiqBudget: locationIQRateLimiter.getStatus(),
+    results,
+  });
 }

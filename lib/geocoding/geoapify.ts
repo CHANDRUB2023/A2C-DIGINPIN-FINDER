@@ -1,5 +1,6 @@
 import { AddressComponents, GeocodingProvider, LocationCandidate } from './types';
 import { calculateVerificationAndConfidence, normalizeStateName } from '../validation/verification';
+import type { EntityPlace } from './entity-resolution.ts';
 
 const GEOAPIFY_BASE_URL = 'https://api.geoapify.com/v1/geocode';
 
@@ -170,5 +171,98 @@ export class GeoapifyProvider implements GeocodingProvider {
     } catch {
       return false;
     }
+  }
+}
+
+const BROAD_GEOAPIFY_RESULT_TYPES = new Set([
+  'country',
+  'state',
+  'county',
+  'city',
+  'postcode',
+  'district',
+  'suburb',
+]);
+
+export async function searchGeoapifyAsEntityPlaces(
+  query: string,
+  apiKey: string,
+  options: { biasLat?: number; biasLon?: number; request?: typeof fetch } = {}
+): Promise<{ places: EntityPlace[]; httpStatus: number }> {
+  const req = options.request || fetch;
+  const params = new URLSearchParams({
+    text: query,
+    filter: 'countrycode:in',
+    limit: '5',
+    apiKey,
+  });
+
+  if (
+    typeof options.biasLat === 'number' &&
+    typeof options.biasLon === 'number' &&
+    Number.isFinite(options.biasLat) &&
+    Number.isFinite(options.biasLon)
+  ) {
+    params.set('bias', `proximity:${options.biasLon},${options.biasLat}`);
+  }
+
+  try {
+    const res = await req(`${GEOAPIFY_BASE_URL}/search?${params.toString()}`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return { places: [], httpStatus: res.status };
+
+    const data = (await res.json()) as { features?: Record<string, unknown>[] };
+    const features = Array.isArray(data.features) ? data.features : [];
+    const places: EntityPlace[] = [];
+
+    for (const f of features) {
+      const props = (f.properties || {}) as Record<string, unknown>;
+      const lat = typeof props.lat === 'number' ? props.lat : Number(props.lat);
+      const lon = typeof props.lon === 'number' ? props.lon : Number(props.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) continue;
+
+      const resultType = String(props.result_type || '').toLowerCase();
+      const isBroad = BROAD_GEOAPIFY_RESULT_TYPES.has(resultType);
+      const category = typeof props.category === 'string' ? props.category : '';
+      const rawOsm = ((props.datasource as Record<string, unknown>)?.raw || {}) as Record<
+        string,
+        unknown
+      >;
+      const osmKey =
+        rawOsm.osm_type && rawOsm.osm_id
+          ? `${String(rawOsm.osm_type).toLowerCase()}:${rawOsm.osm_id}`
+          : undefined;
+
+      const name =
+        (typeof props.name === 'string' && props.name.trim()) ||
+        (typeof props.address_line1 === 'string' && props.address_line1.trim()) ||
+        '';
+      const postcode =
+        typeof props.postcode === 'string' && /^\d{6}$/.test(props.postcode.trim())
+          ? props.postcode.trim()
+          : undefined;
+      const countryCode = String(props.country_code || 'in').toUpperCase();
+
+      places.push({
+        id: `geo_${props.place_id || osmKey || `${lat}_${lon}`}`,
+        ...(osmKey ? { osmKey } : {}),
+        displayName: { text: name },
+        formattedAddress: String(props.formatted || ''),
+        location: { latitude: lat, longitude: lon },
+        types: isBroad ? ['locality', 'political'] : [category || resultType || 'store'],
+        addressComponents: [
+          { types: ['country'], shortText: countryCode },
+          ...(postcode ? [{ types: ['postal_code'], longText: postcode, shortText: postcode }] : []),
+        ],
+      });
+    }
+
+    return { places, httpStatus: 200 };
+  } catch {
+    return { places: [], httpStatus: 503 };
   }
 }

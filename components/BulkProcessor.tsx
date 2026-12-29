@@ -103,6 +103,8 @@ export default function BulkProcessor() {
   const [manifest, setManifest] = useState<ManifestEntry[]>([]);
   const [schemaResults, setSchemaResults] = useState<SchemaValidationResult[]>([]);
   const [apiRequestCount, setApiRequestCount] = useState(0);
+  const [providerCounts, setProviderCounts] = useState({ google: 0, geoapify: 0, locationiq: 0 });
+  const [liqRemainingDaily, setLiqRemainingDaily] = useState<number | null>(null);
   const [currentBatchNum, setCurrentBatchNum] = useState(0);
   const [totalPlannedBatches, setTotalPlannedBatches] = useState(0);
   const [dryRunComplete, setDryRunComplete] = useState(false);
@@ -485,6 +487,16 @@ export default function BulkProcessor() {
 
             if (res.status === 200) {
               const body = await res.json();
+              if (body.providerRequests) {
+                setProviderCounts((prev) => ({
+                  google: prev.google + (body.providerRequests.google || 0),
+                  geoapify: prev.geoapify + (body.providerRequests.geoapify || 0),
+                  locationiq: prev.locationiq + (body.providerRequests.locationiq || 0),
+                }));
+              }
+              if (body.locationiqBudget && typeof body.locationiqBudget.remainingDailyBudget === 'number') {
+                setLiqRemainingDaily(body.locationiqBudget.remainingDailyBudget);
+              }
               batchResults = checkResolveResponse(batch, body);
               break;
             }
@@ -568,6 +580,7 @@ export default function BulkProcessor() {
               entry.verifiedLat = r.lat;
               entry.verifiedLon = r.lon;
               entry.verifiedPlaceId = r.placeId;
+              entry.providerUsed = r.providerUsed;
               entry.evidence = r.evidence;
             } else if (r.status === 'RETRY_PENDING') {
               entry.status = entry.attempts >= MAX_RETRY_ATTEMPTS ? 'FAILED' : 'RETRY_PENDING';
@@ -800,6 +813,16 @@ export default function BulkProcessor() {
     ? summary.statuses.RETRY_PENDING + summary.statuses.FAILED + summary.statuses.REVIEW_REQUIRED
     : 0;
 
+  const googleVerifiedCount = entries.filter(
+    (e) => (e.status === 'VERIFIED' || e.status === 'APPLIED') && (!e.providerUsed || e.providerUsed === 'GOOGLE')
+  ).length;
+  const geoapifyVerifiedCount = entries.filter(
+    (e) => (e.status === 'VERIFIED' || e.status === 'APPLIED') && e.providerUsed === 'GEOAPIFY'
+  ).length;
+  const locationiqVerifiedCount = entries.filter(
+    (e) => (e.status === 'VERIFIED' || e.status === 'APPLIED') && e.providerUsed === 'LOCATIONIQ'
+  ).length;
+
   const flatMatchedCount = flatResults.filter((r) => r.status === 'MATCHED').length;
   const flatAmbiguousCount = flatResults.filter((r) => r.status === 'AMBIGUOUS').length;
   const flatFailedCount = flatResults.filter(
@@ -816,7 +839,15 @@ export default function BulkProcessor() {
           <div>
             <h3 className="text-sm font-bold text-slate-900">Bulk Location DIGIPIN Processor</h3>
             <p className="text-xs text-slate-500">
-              Supports 29-group district workbooks (strict Place ID verification) or flat CSV/XLSX (up to 50 rows)
+              Supports 29-group district workbooks (strict verification) or flat CSV/XLSX ·{' '}
+              <a
+                href="https://locationiq.com"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="underline hover:text-slate-700"
+              >
+                Search by LocationIQ
+              </a>
             </p>
           </div>
         </div>
@@ -1136,6 +1167,15 @@ export default function BulkProcessor() {
                     <span className="text-slate-600">
                       Batch: {currentBatchNum}/{totalPlannedBatches || Math.ceil(summary.uniquePendingPlaceIds / 50)}
                     </span>
+                  </div>
+                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-700 pt-1 border-t border-slate-200">
+                    <span>Google: <strong>{googleVerifiedCount}</strong> ({providerCounts.google} reqs)</span>
+                    <span>Geoapify: <strong className="text-indigo-700">{geoapifyVerifiedCount}</strong> ({providerCounts.geoapify} reqs)</span>
+                    <span>LocationIQ: <strong className="text-emerald-700">{locationiqVerifiedCount}</strong> ({providerCounts.locationiq} reqs)</span>
+                    <span>Fallback Recovered: <strong>{geoapifyVerifiedCount + locationiqVerifiedCount}</strong></span>
+                    {liqRemainingDaily !== null && (
+                      <span>LocationIQ Budget Left: <strong>{liqRemainingDaily}</strong></span>
+                    )}
                   </div>
                   {schemaResults.some((s) => s.mismatches.length > 0) && (
                     <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">

@@ -46,8 +46,16 @@ export type PlaceJob = {
   refs: Reference[];
 };
 
+export type ProviderName = 'GOOGLE' | 'GEOAPIFY' | 'LOCATIONIQ';
+
+export type ProviderRequestCounts = {
+  google: number;
+  geoapify: number;
+  locationiq: number;
+};
+
 export type VerificationEvidence = {
-  source: 'PLACE_DETAILS' | 'TEXT_SEARCH';
+  source: 'PLACE_DETAILS' | 'TEXT_SEARCH' | 'GEOAPIFY_FALLBACK' | 'LOCATIONIQ_FALLBACK';
   coordSource: 'PROVIDER_MAP_PIN';
   countryConfirmed: boolean;
   pincodeConfirmed: boolean | null;
@@ -67,6 +75,8 @@ export type Result = {
   lat?: number;
   lon?: number;
   digipin?: string;
+  providerUsed?: ProviderName;
+  providerRequests?: ProviderRequestCounts;
   evidence?: VerificationEvidence;
 };
 
@@ -534,28 +544,192 @@ async function searchByTextForRef(
   return null;
 }
 
+export type FallbackSearchFn = (
+  query: string,
+  apiKey: string,
+  opts: { biasLat?: number; biasLon?: number; request?: typeof fetch }
+) => Promise<{ places: Place[]; httpStatus: number; rateLimited?: boolean; quotaExhausted?: boolean }>;
+
 export async function resolvePlace(
   job: PlaceJob,
   key: string,
   encode: Encoder,
   request: typeof fetch = fetch,
-  options: { corroborate?: boolean; autoCorrectLinks?: boolean; maxSearchPasses?: number } = {}
+  options: {
+    corroborate?: boolean;
+    autoCorrectLinks?: boolean;
+    maxSearchPasses?: number;
+    geoapifyKey?: string;
+    locationiqKey?: string;
+    geoapifySearch?: FallbackSearchFn;
+    locationiqSearch?: FallbackSearchFn;
+  } = {}
 ): Promise<Result[]> {
+  const counts: ProviderRequestCounts = { google: 0, geoapify: 0, locationiq: 0 };
   const pid = job.placeId || '';
-  const all = (status: Result['status'], reason: string): Result[] =>
+  const all = (
+    status: Result['status'],
+    reason: string,
+    providerUsed?: ProviderName
+  ): Result[] =>
     job.refs.map((ref) => ({
       id: ref.id,
       placeId: pid,
       ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
       status,
       reason,
+      ...(providerUsed ? { providerUsed } : {}),
+      providerRequests: { ...counts },
     }));
+
+  // Helper to run Stage 2 (Geoapify) & Stage 3 (LocationIQ) fallback when Google cannot resolve
+  const runMultiProviderFallback = async (
+    googleFailureResults: Result[]
+  ): Promise<Result[]> => {
+    const firstStatus = googleFailureResults[0]?.status;
+    const isCoordConflict = googleFailureResults.some((r) => /different DIGIPIN/i.test(r.reason));
+    if (
+      isCoordConflict ||
+      (firstStatus !== 'REVIEW_REQUIRED' && firstStatus !== 'NOT_FOUND')
+    ) {
+      return googleFailureResults.map((r) => ({ ...r, providerRequests: { ...counts } }));
+    }
+
+    const primaryRef = job.refs[0];
+    const queries = buildDeduplicatedQueries(primaryRef, 3);
+    const biasLat = primaryRef.biasLat ?? primaryRef.lat;
+    const biasLon = primaryRef.biasLon ?? primaryRef.lon;
+    const coordValidator =
+      primaryRef.lat !== undefined && primaryRef.lon !== undefined
+        ? (lat: number, lon: number) => {
+            const srcCode = encode(primaryRef.lat!, primaryRef.lon!);
+            const candCode = encode(lat, lon);
+            return srcCode.isValid && candCode.isValid && srcCode.rawCode === candCode.rawCode;
+          }
+        : undefined;
+
+    let sharedCandidates: Place[] = [];
+
+    const buildVerifiedFromPlace = (
+      chosen: Place,
+      provider: 'GEOAPIFY' | 'LOCATIONIQ',
+      sourceTag: 'GEOAPIFY_FALLBACK' | 'LOCATIONIQ_FALLBACK',
+      reasonText: string,
+      pincodeConfirmed: boolean | null,
+      addressScore: number
+    ): Result[] => {
+      const lat = chosen.location?.latitude;
+      const lon = chosen.location?.longitude;
+      if (typeof lat !== 'number' || typeof lon !== 'number') {
+        return googleFailureResults.map((r) => ({ ...r, providerRequests: { ...counts } }));
+      }
+      const code = encode(lat, lon);
+      if (!code.isValid || !/^[23456789CJKLMPFT]{10}$/.test(code.rawCode)) {
+        return googleFailureResults.map((r) => ({ ...r, providerRequests: { ...counts } }));
+      }
+      const digipin = `${code.rawCode.slice(0, 4)}-${code.rawCode.slice(4, 8)}-${code.rawCode.slice(8)}`;
+      const name = typeof chosen.displayName?.text === 'string' ? chosen.displayName.text : '';
+      return job.refs.map((ref) => ({
+        id: ref.id,
+        placeId: typeof chosen.id === 'string' ? chosen.id : pid,
+        ...(pid ? { originalPlaceId: pid } : {}),
+        ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
+        status: 'VERIFIED',
+        reason: `${provider} fallback verified (${reasonText})`,
+        verifiedName: name,
+        lat,
+        lon,
+        digipin,
+        providerUsed: provider,
+        providerRequests: { ...counts },
+        evidence: {
+          source: sourceTag,
+          coordSource: 'PROVIDER_MAP_PIN',
+          countryConfirmed: true,
+          pincodeConfirmed,
+          addressMatched: addressScore > 0,
+          digipinReverified: true,
+        },
+      }));
+    };
+
+    // Stage 2: Geoapify
+    if (options.geoapifyKey) {
+      const geoSearch =
+        options.geoapifySearch ||
+        (await import('./geoapify.ts')).searchGeoapifyAsEntityPlaces;
+      for (const q of queries.slice(0, 2)) {
+        counts.geoapify += 1;
+        const geoRes = await geoSearch(q, options.geoapifyKey, { biasLat, biasLon, request });
+        if (geoRes.places.length > 0) {
+          sharedCandidates = mergeDuplicateCandidates([...sharedCandidates, ...geoRes.places]);
+          const outcome = rankAndDisambiguateCandidates(
+            sharedCandidates,
+            { ...primaryRef, originalPlaceId: pid },
+            coordValidator
+          );
+          if (outcome.decision === 'SELECTED' && outcome.selected) {
+            return buildVerifiedFromPlace(
+              outcome.selected.place,
+              'GEOAPIFY',
+              'GEOAPIFY_FALLBACK',
+              outcome.reason,
+              outcome.selected.pincodeConfirmed,
+              outcome.selected.addressScore
+            );
+          }
+        }
+      }
+    }
+
+    // Stage 3: LocationIQ
+    if (options.locationiqKey) {
+      const liqSearch =
+        options.locationiqSearch ||
+        (await import('./locationiq.ts')).searchLocationIQAsEntityPlaces;
+      for (const q of queries.slice(0, 3)) {
+        counts.locationiq += 1;
+        const liqRes = await liqSearch(q, options.locationiqKey, { biasLat, biasLon, request });
+        if (liqRes.quotaExhausted || liqRes.rateLimited) {
+          return googleFailureResults.map((r) => ({
+            ...r,
+            status: liqRes.quotaExhausted ? 'FAILED' : 'RETRY_PENDING',
+            reason: liqRes.quotaExhausted
+              ? 'LocationIQ daily safety budget exhausted'
+              : 'LocationIQ rate limit (HTTP 429); retry with backoff',
+            providerRequests: { ...counts },
+          }));
+        }
+        if (liqRes.places.length > 0) {
+          sharedCandidates = mergeDuplicateCandidates([...sharedCandidates, ...liqRes.places]);
+          const outcome = rankAndDisambiguateCandidates(
+            sharedCandidates,
+            { ...primaryRef, originalPlaceId: pid },
+            coordValidator
+          );
+          if (outcome.decision === 'SELECTED' && outcome.selected) {
+            return buildVerifiedFromPlace(
+              outcome.selected.place,
+              'LOCATIONIQ',
+              'LOCATIONIQ_FALLBACK',
+              outcome.reason,
+              outcome.selected.pincodeConfirmed,
+              outcome.selected.addressScore
+            );
+          }
+        }
+      }
+    }
+
+    return googleFailureResults.map((r) => ({ ...r, providerRequests: { ...counts } }));
+  };
 
   // Priority 1: Exact Google Maps Place ID
   if (pid) {
     let place: Place | null = null;
     let p1Failure: Result[] | null = null;
     try {
+      counts.google += 1;
       const response = await request(
         `https://places.googleapis.com/v1/places/${encodeURIComponent(pid)}`,
         {
@@ -595,10 +769,14 @@ export async function resolvePlace(
           )
         );
         if (corrected.some((c) => c !== null)) {
-          return corrected.map((c, idx) => c || p1Failure![idx]);
+          return corrected.map((c, idx) =>
+            c
+              ? { ...c, providerUsed: 'GOOGLE' as const, providerRequests: { ...counts } }
+              : { ...p1Failure![idx], providerRequests: { ...counts } }
+          );
         }
       }
-      return p1Failure;
+      return runMultiProviderFallback(p1Failure);
     }
 
     if (place!.id !== pid || place!.movedPlaceId) {
@@ -610,10 +788,14 @@ export async function resolvePlace(
           )
         );
         if (corrected.some((c) => c !== null)) {
-          return corrected.map((c, idx) => c || mismatchResults[idx]);
+          return corrected.map((c, idx) =>
+            c
+              ? { ...c, providerUsed: 'GOOGLE' as const, providerRequests: { ...counts } }
+              : { ...mismatchResults[idx], providerRequests: { ...counts } }
+          );
         }
       }
-      return mismatchResults;
+      return runMultiProviderFallback(mismatchResults);
     }
 
     if (options.corroborate) {
@@ -626,30 +808,43 @@ export async function resolvePlace(
       }
     }
 
-    const p1Results = job.refs.map((ref) =>
-      validatePlaceForRef(place!, ref, encode, 'PLACE_DETAILS', job.lookupKey)
-    );
+    const p1Results = job.refs.map((ref) => {
+      const r = validatePlaceForRef(place!, ref, encode, 'PLACE_DETAILS', job.lookupKey);
+      return r.status === 'VERIFIED'
+        ? { ...r, providerUsed: 'GOOGLE' as const, providerRequests: { ...counts } }
+        : { ...r, providerRequests: { ...counts } };
+    });
 
-    if (options.autoCorrectLinks) {
-      const out: Result[] = [];
-      for (let i = 0; i < p1Results.length; i++) {
-        const r = p1Results[i];
-        if (r.status === 'REVIEW_REQUIRED' && !/different DIGIPIN/i.test(r.reason)) {
-          const replacement = await searchByTextForRef(
-            job.refs[i],
-            key,
-            encode,
-            request,
-            job.lookupKey,
-            options.corroborate,
-            pid
-          );
-          out.push(replacement || r);
-        } else {
-          out.push(r);
+    if (p1Results.some((r) => r.status !== 'VERIFIED')) {
+      if (options.autoCorrectLinks) {
+        const out: Result[] = [];
+        for (let i = 0; i < p1Results.length; i++) {
+          const r = p1Results[i];
+          if (r.status === 'REVIEW_REQUIRED' && !/different DIGIPIN/i.test(r.reason)) {
+            const replacement = await searchByTextForRef(
+              job.refs[i],
+              key,
+              encode,
+              request,
+              job.lookupKey,
+              options.corroborate,
+              pid
+            );
+            out.push(
+              replacement
+                ? { ...replacement, providerUsed: 'GOOGLE' as const, providerRequests: { ...counts } }
+                : r
+            );
+          } else {
+            out.push(r);
+          }
         }
+        if (out.every((r) => r.status === 'VERIFIED')) return out;
+        return runMultiProviderFallback(out);
       }
-      return out;
+      if (options.geoapifyKey || options.locationiqKey) {
+        return runMultiProviderFallback(p1Results);
+      }
     }
 
     return p1Results;
@@ -682,6 +877,7 @@ export async function resolvePlace(
     const queryText = queries[passIdx];
     let candidates: Place[] = [];
     try {
+      counts.google += 1;
       const response = await request('https://places.googleapis.com/v1/places:searchText', {
         method: 'POST',
         headers: {
@@ -737,13 +933,17 @@ export async function resolvePlace(
       }
       return job.refs.map((ref) => {
         const r = validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey);
-        if (r.status === 'VERIFIED') return r;
+        if (r.status === 'VERIFIED') {
+          return { ...r, providerUsed: 'GOOGLE' as const, providerRequests: { ...counts } };
+        }
         // If entity-resolution selected a phonetic/transliterated match, encode & verify coords/pin
         const lat = chosen.location?.latitude;
         const lon = chosen.location?.longitude;
-        if (typeof lat !== 'number' || typeof lon !== 'number') return r;
+        if (typeof lat !== 'number' || typeof lon !== 'number') {
+          return { ...r, providerRequests: { ...counts } };
+        }
         const code = encode(lat, lon);
-        if (!code.isValid) return r;
+        if (!code.isValid) return { ...r, providerRequests: { ...counts } };
         const digipin = `${code.rawCode.slice(0, 4)}-${code.rawCode.slice(4, 8)}-${code.rawCode.slice(8)}`;
         const name = typeof chosen.displayName?.text === 'string' ? chosen.displayName.text : '';
         return {
@@ -756,6 +956,8 @@ export async function resolvePlace(
           lat,
           lon,
           digipin,
+          providerUsed: 'GOOGLE' as const,
+          providerRequests: { ...counts },
           evidence: {
             source: 'TEXT_SEARCH',
             coordSource: 'PROVIDER_MAP_PIN',
@@ -770,8 +972,9 @@ export async function resolvePlace(
   }
 
   if (lastTransientError) return lastTransientError;
-  return all(
+  const googleExhausted = all(
     'REVIEW_REQUIRED',
-    `Exhausted ${queries.length} search pass(es) (${accumulatedCandidates.length} unique candidate(s)): ${lastOutcomeReason}`
+    `Exhausted ${queries.length} Google search pass(es) (${accumulatedCandidates.length} unique candidate(s)): ${lastOutcomeReason}`
   );
+  return runMultiProviderFallback(googleExhausted);
 }

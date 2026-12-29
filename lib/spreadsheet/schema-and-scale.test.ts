@@ -309,7 +309,7 @@ describe('Intelligent location search (splitting, deduplication, multi-query fal
     expect(exhausted[0].status).toBe('REVIEW_REQUIRED');
     expect(exhausted[0].lat).toBeUndefined();
     expect(exhausted[0].digipin).toBeUndefined();
-    expect(exhausted[0].reason).toMatch(/Exhausted 3 search pass/);
+    expect(exhausted[0].reason).toMatch(/Exhausted 3 (?:Google )?search pass/);
   });
 
   it('batches 80 distinct unresolved lookup keys into 50 + 30 with VENUE prioritized first', () => {

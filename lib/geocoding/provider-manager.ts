@@ -2,6 +2,7 @@ import { GeocodingProvider, GeocodingResponse, LocationCandidate, QueryType } fr
 import { NominatimProvider } from './nominatim';
 import { GeoapifyProvider } from './geoapify';
 import { GooglePlacesProvider } from './google';
+import { LocationIQProvider } from './locationiq';
 import { calculateHaversineDistance, crossVerifyCandidate } from '../validation/verification';
 
 export class ProviderManager {
@@ -12,18 +13,24 @@ export class ProviderManager {
   constructor() {
     const googleKey = process.env.GOOGLE_MAPS_API_KEY;
     const geoapifyKey = process.env.GEOAPIFY_API_KEY;
+    const locationiqKey = process.env.LOCATIONIQ_API_KEY;
+    const liqFallback = locationiqKey && locationiqKey.trim().length > 0 ? [new LocationIQProvider()] : [];
 
     if (googleKey && googleKey.trim().length > 0) {
       this.primaryProvider = new GooglePlacesProvider();
       if (geoapifyKey && geoapifyKey.trim().length > 0) {
         this.secondaryProvider = new GeoapifyProvider();
-        this.fallbackProviders = [new NominatimProvider()];
+        this.fallbackProviders = [...liqFallback, new NominatimProvider()];
       } else {
         this.secondaryProvider = null;
-        this.fallbackProviders = [new GeoapifyProvider(), new NominatimProvider()];
+        this.fallbackProviders = [new GeoapifyProvider(), ...liqFallback, new NominatimProvider()];
       }
     } else if (geoapifyKey && geoapifyKey.trim().length > 0) {
       this.primaryProvider = new GeoapifyProvider();
+      this.secondaryProvider = null;
+      this.fallbackProviders = [...liqFallback, new NominatimProvider()];
+    } else if (locationiqKey && locationiqKey.trim().length > 0) {
+      this.primaryProvider = new LocationIQProvider();
       this.secondaryProvider = null;
       this.fallbackProviders = [new NominatimProvider()];
     } else {

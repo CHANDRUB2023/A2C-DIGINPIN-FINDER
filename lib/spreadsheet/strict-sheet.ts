@@ -5,6 +5,7 @@
 
 import type {
   PlaceJob,
+  ProviderName,
   Reference,
   Result,
   VerificationEvidence,
@@ -71,6 +72,7 @@ export interface SheetEntry {
   verifiedLon?: number;
   digipin?: string;
   existingDigipin?: string;
+  providerUsed?: ProviderName;
   originalLink: string;
   urlQueryText?: string;
   needsLat: boolean;
@@ -1024,6 +1026,7 @@ export function generateAuditCsv(entries: SheetEntry[]): string {
     'Lon Cell',
     'DIGIPIN Cell',
     'Status',
+    'Provider',
     'Verified Name',
     'Verified Lat',
     'Verified Lon',
@@ -1046,6 +1049,7 @@ export function generateAuditCsv(entries: SheetEntry[]): string {
         csvEscape(e.lonA1),
         csvEscape(e.a1),
         csvEscape(e.status),
+        csvEscape(e.providerUsed || ''),
         csvEscape(e.verifiedName || ''),
         csvEscape(e.verifiedLat !== undefined ? e.verifiedLat : ''),
         csvEscape(e.verifiedLon !== undefined ? e.verifiedLon : ''),
