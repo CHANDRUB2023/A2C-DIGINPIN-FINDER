@@ -1,0 +1,478 @@
+/**
+ * Strict 29-group district spreadsheet scanner, job builder, response validator,
+ * and audit summarizer. Mirrors `scripts/sheets/core.js` with full TypeScript types.
+ */
+
+import type { PlaceJob, Reference, Result } from '@/lib/geocoding/strict-place';
+
+export type CellStatus =
+  | 'PENDING'
+  | 'VERIFIED'
+  | 'APPLIED'
+  | 'EXISTING_UNVALIDATED'
+  | 'EXISTING_INVALID'
+  | 'EXISTING_FORMULA'
+  | 'MISSING_LOCATION'
+  | 'REVIEW_REQUIRED'
+  | 'RETRY_PENDING'
+  | 'FAILED'
+  | 'NOT_FOUND';
+
+export interface GroupLayout {
+  category: string;
+  name: number;
+  address?: number;
+  link: number;
+  pin?: number;
+  target: number;
+}
+
+export interface SheetLayout {
+  headerRow: number;
+  dataStart: number;
+  groups: GroupLayout[];
+}
+
+export interface SheetEntry {
+  id: string;
+  sheet: string;
+  row: number;
+  column: number;
+  a1: string;
+  category: string;
+  placeId: string;
+  expectedText: string;
+  pincode?: string;
+  lat?: number;
+  lon?: number;
+  status: CellStatus;
+  reason: string;
+  digipin?: string;
+  attempts: number;
+  fingerprint: string;
+}
+
+export interface SheetScanPlan {
+  sheet: string;
+  layout: SheetLayout;
+  entries: SheetEntry[];
+  orphanRows: number[];
+  blankRows: number[];
+}
+
+export interface SheetSummary {
+  total: number;
+  accounted: number;
+  unaccounted: number;
+  uniquePendingPlaceIds: number;
+  uniqueEligiblePlaceIds: number;
+  eligibleLocations: number;
+  statuses: Record<CellStatus, number>;
+}
+
+export interface ResolveResponseBody {
+  uniquePlaceIds: number;
+  references: number;
+  results: Result[];
+}
+
+const CATEGORIES = [
+  'BUSSTAND',
+  'TEMPLE',
+  'CHURCH',
+  'MOSQUE',
+  'JAIN TEMPLE',
+  'SHIK SINGH SHABA',
+  'BUDDIST TEMPLE',
+  'HOTEL',
+  'LODGE',
+  'SERVICE APTMT',
+  'RESORT',
+  'VEG NAME WITH LOCATION',
+  'NON VEG NAME WITH LOCATION',
+  'RESTO BARS',
+  'CAFE',
+  'COFFEE SHOP',
+  'DEPARTMENT KIRANA STORE',
+  'JEWELLERY SHOP',
+  'MALL',
+  'CLOTH STORES',
+  'GIFT SHOP',
+  'SALON',
+  'PETROL BUNK',
+  'EV STATION',
+  'MEDICAL SHOP',
+  'NAME',
+  'POLICE STATION',
+  'FIRE STATION',
+];
+
+const EMPTY_MARKERS = new Set(['', 'NA', 'N/A', 'NONE', 'NIL', '-', 'NOT AVAILABLE', 'NO']);
+const DIGIPIN_CODE_RE = /^[23456789CJKLMPFT]{4}-[23456789CJKLMPFT]{4}-[23456789CJKLMPFT]{2}$/;
+const DIGIPIN_RAW_RE = /^[23456789CJKLMPFT]{10}$/;
+
+const clean = (v: unknown): string => String(v == null ? '' : v).trim();
+const label = (v: unknown): string => clean(v).toUpperCase().replace(/[^A-Z0-9]+/g, ' ').trim();
+const present = (v: unknown): boolean => !EMPTY_MARKERS.has(clean(v).toUpperCase());
+const cellAt = (rows: string[][], r: number, c: number): string =>
+  rows[r] && rows[r][c] != null ? rows[r][c] : '';
+
+export const isValidDigipinCode = (v: string): boolean => DIGIPIN_CODE_RE.test(clean(v));
+export const isValidRawDigipin = (v: string): boolean => DIGIPIN_RAW_RE.test(clean(v).replace(/-/g, ''));
+
+export function colIndexToLetter(i: number): string {
+  let s = '';
+  for (let n = i + 1; n > 0; n = Math.floor((n - 1) / 26)) {
+    s = String.fromCharCode(65 + ((n - 1) % 26)) + s;
+  }
+  return s;
+}
+
+export function extractPlaceId(v: string, formula: string): string {
+  const text = `${clean(v)} ${clean(formula)}`;
+  const m = text.match(/(?:place_id(?::|%3A|=)|query_place_id=|\/places\/)([A-Za-z0-9_-]{10,255})(?![A-Za-z0-9_-])/i);
+  if (m) return m[1];
+  const cv = clean(v);
+  return /^ChI[A-Za-z0-9_-]{7,252}$/.test(cv) ? cv : '';
+}
+
+function uniqueHeader(row: string[], name: string): number {
+  const found: number[] = [];
+  row.forEach((v, i) => {
+    if (label(v) === name) found.push(i);
+  });
+  if (found.length !== 1) {
+    throw new Error(`Expected exactly one ${name} header; found ${found.length}`);
+  }
+  return found[0];
+}
+
+export function detectDistrictLayout(values: string[][]): SheetLayout {
+  const candidates: number[] = [];
+  for (let i = 0; i < Math.min(values.length, 12); i++) {
+    if ((values[i] || []).some((v) => label(v) === 'NAME OF THE VENUE')) {
+      candidates.push(i);
+    }
+  }
+  if (candidates.length !== 1) {
+    throw new Error('Venue header not uniquely detected');
+  }
+
+  const top = candidates[0];
+  const h = values[top];
+  const venue: GroupLayout = {
+    category: 'VENUE',
+    name: uniqueHeader(h, 'NAME OF THE VENUE'),
+    address: uniqueHeader(h, 'ADDRESS'),
+    link: uniqueHeader(h, 'LOCATION'),
+    pin: uniqueHeader(h, 'PINCODE'),
+    target: uniqueHeader(h, 'DIGIPIN'),
+  };
+
+  if (
+    !['LATITUDE', 'LATIITUDE'].includes(label(h[venue.target - 2])) ||
+    !['LONGITUDE', 'LONGTITUDE'].includes(label(h[venue.target - 1]))
+  ) {
+    throw new Error('Venue coordinates not adjacent to DIGIPIN');
+  }
+
+  const subRows: number[] = [];
+  for (let i = top + 1; i < Math.min(top + 7, values.length); i++) {
+    if ((values[i] || []).filter((v) => label(v) === 'DIGIPIN').length === 28) {
+      subRows.push(i);
+    }
+  }
+  if (subRows.length !== 1) {
+    throw new Error('Expected 28 facility DIGIPIN headers on a single detail-header row');
+  }
+
+  const sub = subRows[0];
+  const row = values[sub];
+  const groups: GroupLayout[] = [venue];
+  const seen = new Set<string>();
+
+  row.forEach((v, i) => {
+    if (label(v) !== 'DIGIPIN') return;
+    if (
+      !['LATITUDE', 'LATIITUDE'].includes(label(row[i - 2])) ||
+      !['LONGITUDE', 'LONGTITUDE'].includes(label(row[i - 1])) ||
+      label(row[i - 4]) !== 'LOCATION' ||
+      !['KM', 'KMS'].includes(label(row[i - 3]))
+    ) {
+      throw new Error(`Unexpected facility header layout near ${colIndexToLetter(i)}`);
+    }
+    let name = i - 5;
+    if (label(row[name]) === 'SALON TYPE') name--;
+    const category = label(row[name]);
+    if (!CATEGORIES.includes(category) || seen.has(category)) {
+      throw new Error(`Unexpected/duplicate facility header ${category} at ${colIndexToLetter(i)}`);
+    }
+    if (category === 'NAME' && label(row[name - 1]) !== 'HOSPITAL TYPE') {
+      throw new Error('Hospital name header is ambiguous');
+    }
+    seen.add(category);
+    groups.push({
+      category: category === 'NAME' ? 'HOSPITAL' : category,
+      name,
+      link: i - 4,
+      target: i,
+    });
+  });
+
+  if (groups.length !== 29 || seen.size !== 28 || new Set(groups.map((g) => g.target)).size !== 29) {
+    throw new Error('29 unique DIGIPIN columns required');
+  }
+
+  return { headerRow: top + 1, dataStart: sub + 1, groups };
+}
+
+export function scanDistrictSheet(
+  sheet: string,
+  values: string[][],
+  formulas: string[][] = []
+): SheetScanPlan {
+  const layout = detectDistrictLayout(values);
+  const entries: SheetEntry[] = [];
+  const orphanRows: number[] = [];
+  const blankRows: number[] = [];
+
+  for (let r = layout.dataStart; r < values.length; r++) {
+    const row = values[r] || [];
+    const frow = formulas[r] || [];
+    if (!row.some((v) => clean(v) !== '') && !frow.some((v) => clean(v) !== '')) {
+      blankRows.push(r + 1);
+      continue;
+    }
+
+    const orphan = !present(cellAt(values, r, layout.groups[0].name));
+    if (orphan) orphanRows.push(r + 1);
+
+    for (const g of layout.groups) {
+      const name = clean(cellAt(values, r, g.name));
+      const address = g.address === undefined ? '' : clean(cellAt(values, r, g.address));
+      const link = clean(cellAt(values, r, g.link));
+      const linkFormula = clean(cellAt(formulas, r, g.link));
+      const existing = clean(cellAt(values, r, g.target));
+      const targetFormula = clean(cellAt(formulas, r, g.target));
+      const latStr = clean(cellAt(values, r, g.target - 2));
+      const lonStr = clean(cellAt(values, r, g.target - 1));
+      const expectedText = [name, address].filter(present).join(', ');
+      const explicitPin = g.pin === undefined ? '' : clean(cellAt(values, r, g.pin));
+      const pins = [...new Set(expectedText.match(/\b\d{6}\b/g) || [])];
+      const pincode = /^\d{6}$/.test(explicitPin)
+        ? explicitPin
+        : pins.length === 1
+          ? pins[0]
+          : undefined;
+      const pid = extractPlaceId(link, linkFormula);
+      const a1 = colIndexToLetter(g.target) + (r + 1);
+      const id = `${sheet}!${a1}`;
+      const fingerprint = JSON.stringify([
+        g.category,
+        name,
+        address,
+        link,
+        linkFormula,
+        explicitPin,
+        latStr,
+        lonStr,
+        existing,
+        targetFormula,
+      ]);
+
+      let status: CellStatus = 'PENDING';
+      let reason = '';
+      if (targetFormula) {
+        status = 'EXISTING_FORMULA';
+        reason = 'Target contains a formula; preserved';
+      } else if (existing !== '') {
+        status = isValidRawDigipin(existing) ? 'EXISTING_UNVALIDATED' : 'EXISTING_INVALID';
+        reason = 'Existing target preserved; no independent location validation';
+      } else if (orphan) {
+        status = 'REVIEW_REQUIRED';
+        reason = 'Row has data but no venue name';
+      } else if (![name, address, link, linkFormula, latStr, lonStr].some(present)) {
+        status = 'MISSING_LOCATION';
+        reason = 'No source location in this group';
+      } else if (!pid || !expectedText) {
+        status = 'REVIEW_REQUIRED';
+        reason = 'Missing usable Place ID or source name';
+      } else if (
+        (latStr || lonStr) &&
+        (!latStr || !lonStr || !Number.isFinite(Number(latStr)) || !Number.isFinite(Number(lonStr)))
+      ) {
+        status = 'REVIEW_REQUIRED';
+        reason = 'Incomplete or invalid source coordinates';
+      } else if (pins.length > 1 || (pincode && pins.length > 0 && !pins.includes(pincode))) {
+        status = 'REVIEW_REQUIRED';
+        reason = 'Conflicting or multiple source pincodes';
+      }
+
+      const hasCoords =
+        Boolean(latStr && lonStr) &&
+        Number.isFinite(Number(latStr)) &&
+        Number.isFinite(Number(lonStr));
+
+      entries.push({
+        id,
+        sheet,
+        row: r + 1,
+        column: g.target + 1,
+        a1,
+        category: g.category,
+        placeId: pid,
+        expectedText,
+        pincode,
+        ...(hasCoords ? { lat: Number(latStr), lon: Number(lonStr) } : {}),
+        status,
+        reason,
+        attempts: 0,
+        fingerprint,
+      });
+    }
+  }
+
+  return { sheet, layout, entries, orphanRows, blankRows };
+}
+
+export function buildPlaceJobs(entries: SheetEntry[], statuses: CellStatus[] = ['PENDING', 'RETRY_PENDING']): PlaceJob[] {
+  const allowed = new Set(statuses);
+  const byId = new Map<string, PlaceJob>();
+  for (const e of entries) {
+    if (!allowed.has(e.status) || !e.placeId) continue;
+    let job = byId.get(e.placeId);
+    if (!job) {
+      job = { placeId: e.placeId, refs: [] };
+      byId.set(e.placeId, job);
+    }
+    const ref: Reference = {
+      id: e.id,
+      expectedText: e.expectedText,
+      ...(e.pincode ? { pincode: e.pincode } : {}),
+      ...(e.lat !== undefined && e.lon !== undefined ? { lat: e.lat, lon: e.lon } : {}),
+    };
+    job.refs.push(ref);
+  }
+  return [...byId.values()];
+}
+
+export function checkResolveResponse(batch: PlaceJob[], body: unknown): Result[] {
+  const expected = new Map<string, string>();
+  for (const job of batch) {
+    for (const ref of job.refs) {
+      if (expected.has(ref.id)) throw new Error('Duplicate requested cell');
+      expected.set(ref.id, job.placeId);
+    }
+  }
+
+  const parsed = body as Partial<ResolveResponseBody> | null;
+  if (
+    !parsed ||
+    !Array.isArray(parsed.results) ||
+    parsed.references !== expected.size ||
+    parsed.uniquePlaceIds !== batch.length ||
+    parsed.results.length !== expected.size
+  ) {
+    throw new Error('Incomplete API response; no cells from batch may be written');
+  }
+
+  const seen = new Set<string>();
+  for (const r of parsed.results) {
+    if (
+      !r ||
+      !expected.has(r.id) ||
+      expected.get(r.id) !== r.placeId ||
+      seen.has(r.id) ||
+      !['VERIFIED', 'REVIEW_REQUIRED', 'NOT_FOUND', 'RETRY_PENDING', 'FAILED'].includes(r.status)
+    ) {
+      throw new Error('Mismatched API response; no cells from batch may be written');
+    }
+    if (r.status === 'VERIFIED' && (!r.digipin || !isValidDigipinCode(r.digipin))) {
+      throw new Error('Invalid verified DIGIPIN in response');
+    }
+    if (r.status !== 'VERIFIED' && r.digipin) {
+      throw new Error('Unverified response must not contain a DIGIPIN');
+    }
+    seen.add(r.id);
+  }
+
+  return parsed.results;
+}
+
+const ALL_STATUSES: CellStatus[] = [
+  'PENDING',
+  'VERIFIED',
+  'APPLIED',
+  'EXISTING_UNVALIDATED',
+  'EXISTING_INVALID',
+  'EXISTING_FORMULA',
+  'MISSING_LOCATION',
+  'REVIEW_REQUIRED',
+  'RETRY_PENDING',
+  'FAILED',
+  'NOT_FOUND',
+];
+
+export function summarizeEntries(entries: SheetEntry[]): SheetSummary {
+  const statuses = Object.fromEntries(ALL_STATUSES.map((s) => [s, 0])) as Record<CellStatus, number>;
+  const eligibleIds = new Set<string>();
+  let eligibleLocations = 0;
+
+  for (const e of entries) {
+    statuses[e.status] = (statuses[e.status] || 0) + 1;
+    if (e.placeId && e.expectedText && e.status !== 'MISSING_LOCATION') {
+      if (['PENDING', 'RETRY_PENDING', 'VERIFIED', 'APPLIED', 'NOT_FOUND', 'FAILED'].includes(e.status)) {
+        eligibleLocations++;
+        eligibleIds.add(e.placeId);
+      }
+    }
+  }
+
+  const accounted = Object.values(statuses).reduce((a, b) => a + b, 0);
+  const pendingJobs = buildPlaceJobs(entries, ['PENDING', 'RETRY_PENDING']);
+
+  return {
+    total: entries.length,
+    accounted,
+    unaccounted: entries.length - accounted,
+    uniquePendingPlaceIds: pendingJobs.length,
+    uniqueEligiblePlaceIds: eligibleIds.size,
+    eligibleLocations,
+    statuses,
+  };
+}
+
+function csvEscape(v: string | number | undefined): string {
+  const s = String(v ?? '');
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function generateAuditCsv(entries: SheetEntry[]): string {
+  const header = [
+    'Worksheet',
+    'Cell Reference',
+    'Category',
+    'Place ID',
+    'Status',
+    'Generated DIGIPIN',
+    'Reason',
+    'Attempts',
+  ];
+  const rows = [
+    header.join(','),
+    ...entries.map((e) =>
+      [
+        csvEscape(e.sheet),
+        csvEscape(e.a1),
+        csvEscape(e.category),
+        csvEscape(e.placeId),
+        csvEscape(e.status),
+        csvEscape(e.digipin || ''),
+        csvEscape(e.reason),
+        csvEscape(e.attempts),
+      ].join(',')
+    ),
+  ];
+  return rows.join('\r\n');
+}
