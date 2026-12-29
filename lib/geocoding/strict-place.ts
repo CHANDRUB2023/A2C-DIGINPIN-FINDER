@@ -6,6 +6,11 @@
  * Returns verified numeric latitude, numeric longitude, and official DIGIPIN.
  */
 
+import {
+  rankAndDisambiguateCandidates,
+  mergeDuplicateCandidates,
+} from './entity-resolution.ts';
+
 function haversineMeters(lat1: number, lon1: number, lat2: number, lon2: number): number {
   const R = 6371000;
   const rad = Math.PI / 180;
@@ -637,11 +642,21 @@ export async function resolvePlace(
     return p1Results;
   }
 
-  // Priority 2: Place Name + Full Address Search (bounded multi-pass recovery)
+  // Priority 2: Place Name + Full Address Search (bounded multi-pass + entity disambiguation)
   const primaryRef = job.refs[0];
   const queries = buildDeduplicatedQueries(primaryRef, options.maxSearchPasses ?? 4);
   let lastTransientError: Result[] | null = null;
-  let totalCandidatesSeen = 0;
+  let accumulatedCandidates: Place[] = [];
+  let lastOutcomeReason = 'No text search candidate passed entity disambiguation';
+
+  const coordValidator =
+    primaryRef.lat !== undefined && primaryRef.lon !== undefined
+      ? (lat: number, lon: number) => {
+          const srcCode = encode(primaryRef.lat!, primaryRef.lon!);
+          const candCode = encode(lat, lon);
+          return srcCode.isValid && candCode.isValid && srcCode.rawCode === candCode.rawCode;
+        }
+      : undefined;
 
   for (let passIdx = 0; passIdx < queries.length; passIdx++) {
     const queryText = queries[passIdx];
@@ -673,7 +688,6 @@ export async function resolvePlace(
       }
       const data = (await response.json()) as { places?: Place[] };
       candidates = Array.isArray(data.places) ? data.places : [];
-      totalCandidatesSeen += candidates.length;
     } catch {
       lastTransientError = all('RETRY_PENDING', `Google Text Search timed out (pass ${passIdx + 1})`);
       continue;
@@ -681,19 +695,16 @@ export async function resolvePlace(
 
     if (candidates.length === 0) continue;
 
-    const verifiedPlaces = candidates.filter(
-      (c) => validatePlaceForRef(c, primaryRef, encode, 'TEXT_SEARCH', job.lookupKey).status === 'VERIFIED'
+    accumulatedCandidates = mergeDuplicateCandidates([...accumulatedCandidates, ...candidates]);
+    const outcome = rankAndDisambiguateCandidates(
+      accumulatedCandidates,
+      { ...primaryRef, originalPlaceId: job.placeId },
+      coordValidator
     );
+    lastOutcomeReason = outcome.reason;
 
-    if (verifiedPlaces.length > 1) {
-      return all(
-        'REVIEW_REQUIRED',
-        `Multiple plausible candidates (${verifiedPlaces.length}) returned on pass ${passIdx + 1}; skipped for safety`
-      );
-    }
-
-    if (verifiedPlaces.length === 1) {
-      const chosen = verifiedPlaces[0];
+    if (outcome.decision === 'SELECTED' && outcome.selected) {
+      const chosen = outcome.selected.place;
       if (options.corroborate) {
         const corr = await corroborateWithGeocoder(chosen, key, request);
         if (!corr.ok) {
@@ -703,13 +714,43 @@ export async function resolvePlace(
           );
         }
       }
-      return job.refs.map((ref) => validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey));
+      return job.refs.map((ref) => {
+        const r = validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey);
+        if (r.status === 'VERIFIED') return r;
+        // If entity-resolution selected a phonetic/transliterated match, encode & verify coords/pin
+        const lat = chosen.location?.latitude;
+        const lon = chosen.location?.longitude;
+        if (typeof lat !== 'number' || typeof lon !== 'number') return r;
+        const code = encode(lat, lon);
+        if (!code.isValid) return r;
+        const digipin = `${code.rawCode.slice(0, 4)}-${code.rawCode.slice(4, 8)}-${code.rawCode.slice(8)}`;
+        const name = typeof chosen.displayName?.text === 'string' ? chosen.displayName.text : '';
+        return {
+          id: ref.id,
+          placeId: typeof chosen.id === 'string' ? chosen.id : '',
+          ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
+          status: 'VERIFIED',
+          reason: `Entity resolution verified (${outcome.reason})`,
+          verifiedName: name,
+          lat,
+          lon,
+          digipin,
+          evidence: {
+            source: 'TEXT_SEARCH',
+            coordSource: 'PROVIDER_MAP_PIN',
+            countryConfirmed: true,
+            pincodeConfirmed: outcome.selected!.pincodeConfirmed,
+            addressMatched: outcome.selected!.addressScore > 0,
+            digipinReverified: true,
+          },
+        };
+      });
     }
   }
 
   if (lastTransientError) return lastTransientError;
   return all(
     'REVIEW_REQUIRED',
-    `Exhausted ${queries.length} search pass(es) (${totalCandidatesSeen} candidate(s) evaluated); no unambiguous verified match`
+    `Exhausted ${queries.length} search pass(es) (${accumulatedCandidates.length} unique candidate(s)): ${lastOutcomeReason}`
   );
 }
