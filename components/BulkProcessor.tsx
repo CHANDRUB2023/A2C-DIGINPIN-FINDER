@@ -34,7 +34,6 @@ import {
   isValidDigipinCode,
   runIntegrityAudit,
   generateIntegrityAuditCsv,
-  generateLinkAuditCsv,
   type ManifestEntry,
   type SheetEntry,
   type SheetSummary,
@@ -569,9 +568,6 @@ export default function BulkProcessor() {
               entry.verifiedLat = r.lat;
               entry.verifiedLon = r.lon;
               entry.verifiedPlaceId = r.placeId;
-              entry.verifiedMapsUrl = r.verifiedMapsUrl;
-              entry.linkStatus = r.linkStatus;
-              entry.linkReason = r.linkReason;
               entry.evidence = r.evidence;
             } else if (r.status === 'RETRY_PENDING') {
               entry.status = entry.attempts >= MAX_RETRY_ATTEMPTS ? 'FAILED' : 'RETRY_PENDING';
@@ -579,16 +575,12 @@ export default function BulkProcessor() {
               entry.digipin = undefined;
               entry.verifiedLat = undefined;
               entry.verifiedLon = undefined;
-              entry.verifiedMapsUrl = undefined;
             } else {
               entry.status = r.status;
               entry.reason = r.reason;
               entry.digipin = undefined;
               entry.verifiedLat = undefined;
               entry.verifiedLon = undefined;
-              entry.verifiedMapsUrl = undefined;
-              entry.linkStatus = r.linkStatus;
-              entry.linkReason = r.linkReason;
             }
           }
         }
@@ -676,17 +668,6 @@ export default function BulkProcessor() {
             if (e.needsLat && e.verifiedLat !== undefined) patches[e.latA1] = e.verifiedLat;
             if (e.needsLon && e.verifiedLon !== undefined) patches[e.lonA1] = e.verifiedLon;
             if (e.needsDigipin) patches[e.a1] = e.digipin;
-            if (
-              e.verifiedMapsUrl &&
-              !e.linkHasFormula &&
-              (e.linkStatus === 'LINK_CORRECTED' || (e.linkStatus === 'LINK_ADDED' && e.needsLink))
-            ) {
-              patches[e.linkA1] = {
-                value: e.verifiedMapsUrl,
-                allowOverwrite: e.linkStatus === 'LINK_CORRECTED',
-                isUrl: true,
-              };
-            }
             e.status = 'APPLIED';
           }
         }
@@ -781,19 +762,6 @@ export default function BulkProcessor() {
     URL.revokeObjectURL(url);
   };
 
-  const handleDownloadLinkAuditReport = () => {
-    if (entries.length === 0) return;
-    const csv = generateLinkAuditCsv(entries);
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    const baseName = (fileName || 'Districts').replace(/\.xlsx$/i, '');
-    a.href = url;
-    a.download = `${baseName}_Link_Correction_Audit_${Date.now()}.csv`;
-    a.click();
-    URL.revokeObjectURL(url);
-  };
-
   const handleDownloadFlatResults = () => {
     if (flatResults.length === 0) return;
     const exportRows = flatResults.map((r) => ({
@@ -829,16 +797,6 @@ export default function BulkProcessor() {
   const failedCount = summary ? summary.statuses.FAILED + summary.statuses.NOT_FOUND : 0;
   const pendingCount = summary ? summary.statuses.PENDING + summary.statuses.RETRY_PENDING : 0;
   const retryableCount = summary ? summary.statuses.RETRY_PENDING + summary.statuses.FAILED : 0;
-
-  const linkVerifiedCount = entries.filter((e) => e.linkStatus === 'LINK_VERIFIED').length;
-  const linkCorrectedCount = entries.filter((e) => e.linkStatus === 'LINK_CORRECTED').length;
-  const linkAddedCount = entries.filter((e) => e.linkStatus === 'LINK_ADDED').length;
-  const linkIncorrectDetectedCount = entries.filter(
-    (e) => e.linkStatus === 'LINK_CORRECTED' || e.linkStatus === 'LINK_MISMATCH'
-  ).length;
-  const linkUnverifiedSkippedCount = entries.filter(
-    (e) => e.linkStatus === 'LINK_UNVERIFIED' || e.linkStatus === 'EXISTING_COORDINATE_CONFLICT'
-  ).length;
 
   const flatMatchedCount = flatResults.filter((r) => r.status === 'MATCHED').length;
   const flatAmbiguousCount = flatResults.filter((r) => r.status === 'AMBIGUOUS').length;
@@ -1177,13 +1135,6 @@ export default function BulkProcessor() {
                       Batch: {currentBatchNum}/{totalPlannedBatches || Math.ceil(summary.uniquePendingPlaceIds / 50)}
                     </span>
                   </div>
-                  <div className="flex flex-wrap gap-3 text-[11px] text-slate-700 pt-1 border-t border-slate-200">
-                    <span>Links Retained: <strong>{linkVerifiedCount}</strong></span>
-                    <span>Incorrect Detected: <strong>{linkIncorrectDetectedCount}</strong></span>
-                    <span>Auto-Corrected: <strong className="text-emerald-700">{linkCorrectedCount}</strong></span>
-                    <span>Missing Added: <strong className="text-blue-700">{linkAddedCount}</strong></span>
-                    <span>Unverified Skipped: <strong className="text-amber-700">{linkUnverifiedSkippedCount}</strong></span>
-                  </div>
                   {schemaResults.some((s) => s.mismatches.length > 0) && (
                     <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">
                       Header differences detected ({schemaResults.reduce((n, s) => n + s.mismatches.length, 0)}).
@@ -1370,15 +1321,6 @@ export default function BulkProcessor() {
                 >
                   <Download className="w-4 h-4" />
                   <span>Download Integrity Audit Report</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleDownloadLinkAuditReport}
-                  disabled={isRunning || entries.length === 0}
-                  className="sm:col-span-2 bg-violet-700 hover:bg-violet-800 disabled:bg-slate-200 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
-                >
-                  <Download className="w-4 h-4" />
-                  <span>Download Link Correction Audit Report</span>
                 </button>
               </div>
             </div>

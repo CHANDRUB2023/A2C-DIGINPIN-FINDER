@@ -195,7 +195,6 @@ describe('207-column, 30-group, 300-entry regression (FLOWER SHOP & BOUQUET SHOP
     expect(results[0].status).toBe('VERIFIED');
     expect(results[0].placeId).toBe(newPid);
     expect(results[0].originalPlaceId).toBe(oldPid);
-    expect(results[0].linkStatus).toBe('LINK_CORRECTED');
 
     const checked = checkResolveResponse(batch, {
       uniquePlaceIds: 1,
@@ -205,7 +204,7 @@ describe('207-column, 30-group, 300-entry regression (FLOWER SHOP & BOUQUET SHOP
     expect(checked).toHaveLength(1);
   });
 
-  it('updates both displayed URL AND native XLSX hyperlink relationship (even when rId is shared)', () => {
+  it('preserves original Google Maps URLs and native XLSX hyperlinks untouched while writing Lat/Lon/DIGIPIN', () => {
     const enc = (s: string) => new TextEncoder().encode(s);
     const xlsxBytes = zipSync({
       'xl/workbook.xml': enc(
@@ -222,11 +221,9 @@ describe('207-column, 30-group, 300-entry regression (FLOWER SHOP & BOUQUET SHOP
       ),
     });
 
-    const newUrl = 'https://www.google.com/maps/place/?q=place_id:ChIJ_NEW_VERIFIED_456';
     const archive = parseXlsxArchive(xlsxBytes);
     const patched = buildPatchedWorkbook(archive, {
       'xl/worksheets/sheet1.xml': {
-        H4: { value: newUrl, allowOverwrite: true, isUrl: true },
         N4: 9.3642,
         O4: 78.8391,
         P4: 'MC8T-J94K-LT',
@@ -235,10 +232,14 @@ describe('207-column, 30-group, 300-entry regression (FLOWER SHOP & BOUQUET SHOP
 
     const outArchive = parseXlsxArchive(patched);
     const { values, hyperlinks } = readXlsxSheet(outArchive, 'xl/worksheets/sheet1.xml');
-    expect(values[3][7]).toBe(newUrl);
-    expect(hyperlinks['H4']).toBe(newUrl);
-    // Shared H5 must remain pointing to the original URL!
+    expect(values[3][7]).toBe('https://maps.google.com/?q=old');
+    expect(hyperlinks['H4']).toBe('https://maps.google.com/?q=old');
     expect(hyperlinks['H5']).toBe('https://maps.google.com/?q=old');
-    expect(unzipSync(patched)['xl/worksheets/_rels/sheet1.xml.rels']).toBeDefined();
+    expect(values[3][13]).toBe('9.3642');
+    expect(values[3][14]).toBe('78.8391');
+    expect(values[3][15]).toBe('MC8T-J94K-LT');
+    expect(unzipSync(patched)['xl/worksheets/_rels/sheet1.xml.rels']).toEqual(
+      archive.files['xl/worksheets/_rels/sheet1.xml.rels']
+    );
   });
 });

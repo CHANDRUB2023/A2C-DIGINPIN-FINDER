@@ -47,14 +47,6 @@ export type VerificationEvidence = {
   digipinReverified: boolean;
 };
 
-export type LinkVerificationStatus =
-  | 'LINK_VERIFIED'
-  | 'LINK_CORRECTED'
-  | 'LINK_ADDED'
-  | 'LINK_MISMATCH'
-  | 'LINK_UNVERIFIED'
-  | 'EXISTING_COORDINATE_CONFLICT';
-
 export type Result = {
   id: string;
   placeId: string;
@@ -66,9 +58,6 @@ export type Result = {
   lat?: number;
   lon?: number;
   digipin?: string;
-  verifiedMapsUrl?: string;
-  linkStatus?: LinkVerificationStatus;
-  linkReason?: string;
   evidence?: VerificationEvidence;
 };
 
@@ -268,8 +257,61 @@ export function parseJobs(body: unknown): PlaceJob[] {
   return jobs as PlaceJob[];
 }
 
-export function buildCanonicalMapsUrl(placeId: string): string {
-  return `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(placeId)}`;
+export function splitCombinedNameAndAddress(
+  expectedText: string,
+  explicitName?: string,
+  explicitAddress?: string
+): { placeName: string; address: string } {
+  if (explicitName && explicitAddress) {
+    return { placeName: explicitName.trim(), address: explicitAddress.trim() };
+  }
+  const parts = expectedText
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length <= 1) {
+    return { placeName: (explicitName || expectedText).trim(), address: (explicitAddress || '').trim() };
+  }
+  return {
+    placeName: (explicitName || parts[0]).trim(),
+    address: (explicitAddress || parts.slice(1).join(', ')).trim(),
+  };
+}
+
+export function buildDeduplicatedQueries(ref: Reference): string[] {
+  const { placeName, address } = splitCombinedNameAndAddress(
+    ref.expectedText,
+    ref.placeName,
+    ref.address
+  );
+  const dedupeSegments = (segments: (string | undefined)[]) => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const seg of segments) {
+      if (!seg) continue;
+      for (const part of seg.split(',')) {
+        const trimmed = part.trim();
+        const norm = normalizeLocationText(trimmed);
+        if (!trimmed || !norm || seen.has(norm)) continue;
+        seen.add(norm);
+        out.push(trimmed);
+      }
+    }
+    return out.join(', ');
+  };
+
+  const q1 = dedupeSegments([placeName, address, ref.pincode]);
+  // Alternative 2: remove noisy "Near / Opp / No." prefixes from address segments
+  const cleanedAddress = address
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s && !/^(near|opp|opposite|behind|beside|no\.?\s*\d)/i.test(s))
+    .join(', ');
+  const q2 = dedupeSegments([placeName, cleanedAddress, ref.pincode]);
+  // Alternative 3: read-only URL query text if available
+  const q3 = ref.urlQueryText ? dedupeSegments([ref.urlQueryText, ref.pincode]) : '';
+
+  return [...new Set([q1, q2, q3].filter((q) => q.length >= 3))];
 }
 
 function validatePlaceForRef(
@@ -277,23 +319,15 @@ function validatePlaceForRef(
   ref: Reference,
   encode: Encoder,
   source: 'PLACE_DETAILS' | 'TEXT_SEARCH',
-  lookupKey?: string,
-  linkStatusOverride?: LinkVerificationStatus,
-  linkReasonOverride?: string
+  lookupKey?: string
 ): Result {
   const pid = typeof place.id === 'string' ? place.id : '';
-  const fail = (
-    status: Result['status'],
-    reason: string,
-    linkStatus: LinkVerificationStatus = ref.originalUrl ? 'LINK_MISMATCH' : 'LINK_UNVERIFIED'
-  ): Result => ({
+  const fail = (status: Result['status'], reason: string): Result => ({
     id: ref.id,
     placeId: pid,
     ...(lookupKey ? { lookupKey } : {}),
     status,
     reason,
-    linkStatus,
-    linkReason: reason,
   });
 
   if (place.movedPlaceId) return fail('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
@@ -348,22 +382,9 @@ function validatePlaceForRef(
   if (ref.lat !== undefined && ref.lon !== undefined) {
     const sourceCode = encode(ref.lat, ref.lon);
     if (!sourceCode.isValid || sourceCode.rawCode !== code.rawCode) {
-      return fail(
-        'REVIEW_REQUIRED',
-        'Existing source coordinates encode to a different DIGIPIN cell',
-        'EXISTING_COORDINATE_CONFLICT'
-      );
+      return fail('REVIEW_REQUIRED', 'Existing source coordinates encode to a different DIGIPIN cell');
     }
   }
-
-  const verifiedMapsUrl = PLACE_ID.test(pid) ? buildCanonicalMapsUrl(pid) : undefined;
-  const linkStatus: LinkVerificationStatus =
-    linkStatusOverride ||
-    (source === 'PLACE_DETAILS'
-      ? 'LINK_VERIFIED'
-      : ref.originalUrl
-        ? 'LINK_CORRECTED'
-        : 'LINK_ADDED');
 
   return {
     id: ref.id,
@@ -378,15 +399,6 @@ function validatePlaceForRef(
     lat,
     lon,
     digipin,
-    verifiedMapsUrl,
-    linkStatus,
-    linkReason:
-      linkReasonOverride ||
-      (linkStatus === 'LINK_VERIFIED'
-        ? 'Existing Google Maps Place ID confirmed'
-        : linkStatus === 'LINK_CORRECTED'
-          ? 'Replaced incorrect/outdated link with verified Place ID URL'
-          : 'Added verified Google Maps Place ID link'),
     evidence: {
       source,
       coordSource: 'PROVIDER_MAP_PIN',
@@ -439,56 +451,53 @@ async function searchByTextForRef(
   corroborate?: boolean,
   originalPlaceId?: string
 ): Promise<Result | null> {
-  const queryText = [ref.placeName, ref.address || ref.expectedText, ref.pincode, ref.urlQueryText]
-    .filter(Boolean)
-    .join(', ');
-  if (!queryText.trim()) return null;
+  const queries = buildDeduplicatedQueries(ref);
+  if (queries.length === 0) return null;
 
-  try {
-    const response = await request('https://places.googleapis.com/v1/places:searchText', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': key,
-        'X-Goog-FieldMask':
-          'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
-      },
-      body: JSON.stringify({
-        textQuery: queryText,
-        regionCode: 'IN',
-        pageSize: 5,
-      }),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(8000),
-    });
+  for (const queryText of queries) {
+    try {
+      const response = await request('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': key,
+          'X-Goog-FieldMask':
+            'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
+        },
+        body: JSON.stringify({
+          textQuery: queryText,
+          regionCode: 'IN',
+          pageSize: 5,
+        }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+      });
 
-    if (!response.ok) return null;
-    const data = (await response.json()) as { places?: Place[] };
-    const candidates = Array.isArray(data.places) ? data.places : [];
-    if (candidates.length === 0) return null;
+      if (!response.ok) continue;
+      const data = (await response.json()) as { places?: Place[] };
+      const candidates = Array.isArray(data.places) ? data.places : [];
+      if (candidates.length === 0) continue;
 
-    const verifiedPlaces = candidates.filter(
-      (c) => validatePlaceForRef(c, ref, encode, 'TEXT_SEARCH', lookupKey).status === 'VERIFIED'
-    );
-    if (verifiedPlaces.length !== 1) return null;
-
-    const chosen = verifiedPlaces[0];
-    if (corroborate) {
-      const corr = await corroborateWithGeocoder(chosen, key, request);
-      if (!corr.ok) return null;
+      const verifiedPlaces = candidates.filter(
+        (c) => validatePlaceForRef(c, ref, encode, 'TEXT_SEARCH', lookupKey).status === 'VERIFIED'
+      );
+      if (verifiedPlaces.length === 1) {
+        const chosen = verifiedPlaces[0];
+        if (corroborate) {
+          const corr = await corroborateWithGeocoder(chosen, key, request);
+          if (!corr.ok) continue;
+        }
+        const res = validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', lookupKey);
+        if (originalPlaceId) res.originalPlaceId = originalPlaceId;
+        return res;
+      }
+      // If multiple plausible candidates matched, stop and require manual review
+      if (verifiedPlaces.length > 1) return null;
+    } catch {
+      // Try next alternative query
     }
-
-    const linkStatus: LinkVerificationStatus = ref.originalUrl ? 'LINK_CORRECTED' : 'LINK_ADDED';
-    const linkReason = ref.originalUrl
-      ? 'Replaced incorrect/outdated Google Maps link with verified Place ID URL'
-      : 'Added verified Google Maps Place ID link';
-
-    const res = validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', lookupKey, linkStatus, linkReason);
-    if (originalPlaceId) res.originalPlaceId = originalPlaceId;
-    return res;
-  } catch {
-    return null;
   }
+  return null;
 }
 
 export async function resolvePlace(
@@ -499,18 +508,13 @@ export async function resolvePlace(
   options: { corroborate?: boolean; autoCorrectLinks?: boolean } = {}
 ): Promise<Result[]> {
   const pid = job.placeId || '';
-  const all = (
-    status: Result['status'],
-    reason: string,
-    linkStatus?: LinkVerificationStatus
-  ): Result[] =>
+  const all = (status: Result['status'], reason: string): Result[] =>
     job.refs.map((ref) => ({
       id: ref.id,
       placeId: pid,
       ...(job.lookupKey ? { lookupKey: job.lookupKey } : {}),
       status,
       reason,
-      ...(linkStatus ? { linkStatus, linkReason: reason } : {}),
     }));
 
   // Priority 1: Exact Google Maps Place ID
@@ -535,7 +539,7 @@ export async function resolvePlace(
         return all('RETRY_PENDING', `Google HTTP ${response.status}`);
       }
       if (response.status === 404) {
-        p1Failure = all('NOT_FOUND', 'Place ID not found; no fallback used', 'LINK_MISMATCH');
+        p1Failure = all('NOT_FOUND', 'Place ID not found; no fallback used');
       } else if (!response.ok) {
         return all('FAILED', `Google HTTP ${response.status}; check key, API, billing and input`);
       } else {
@@ -564,11 +568,7 @@ export async function resolvePlace(
     }
 
     if (place!.id !== pid || place!.movedPlaceId) {
-      const mismatchResults = all(
-        'REVIEW_REQUIRED',
-        'Returned or moved Place ID differs from source',
-        'LINK_MISMATCH'
-      );
+      const mismatchResults = all('REVIEW_REQUIRED', 'Returned or moved Place ID differs from source');
       if (options.autoCorrectLinks) {
         const corrected = await Promise.all(
           job.refs.map((ref) =>
@@ -587,8 +587,7 @@ export async function resolvePlace(
       if (!corr.ok) {
         return all(
           'REVIEW_REQUIRED',
-          `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`,
-          'LINK_MISMATCH'
+          `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
         );
       }
     }
@@ -601,10 +600,7 @@ export async function resolvePlace(
       const out: Result[] = [];
       for (let i = 0; i < p1Results.length; i++) {
         const r = p1Results[i];
-        if (
-          r.status === 'REVIEW_REQUIRED' &&
-          r.linkStatus !== 'EXISTING_COORDINATE_CONFLICT'
-        ) {
+        if (r.status === 'REVIEW_REQUIRED' && !/different DIGIPIN/i.test(r.reason)) {
           const replacement = await searchByTextForRef(
             job.refs[i],
             key,
@@ -625,69 +621,70 @@ export async function resolvePlace(
     return p1Results;
   }
 
-  // Priority 2: Place Name + Full Address Search (only when no usable Place ID)
+  // Priority 2: Place Name + Full Address Search (multi-query with deduplication)
   const primaryRef = job.refs[0];
-  const queryText = [primaryRef.placeName, primaryRef.address || primaryRef.expectedText, primaryRef.pincode]
-    .filter(Boolean)
-    .join(', ');
+  const queries = buildDeduplicatedQueries(primaryRef);
+  let lastTransientError: Result[] | null = null;
 
-  let candidates: Place[] = [];
-  try {
-    const response = await request('https://places.googleapis.com/v1/places:searchText', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': key,
-        'X-Goog-FieldMask':
-          'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
-      },
-      body: JSON.stringify({
-        textQuery: queryText,
-        regionCode: 'IN',
-        pageSize: 5,
-      }),
-      cache: 'no-store',
-      signal: AbortSignal.timeout(8000),
-    });
+  for (const queryText of queries) {
+    let candidates: Place[] = [];
+    try {
+      const response = await request('https://places.googleapis.com/v1/places:searchText', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': key,
+          'X-Goog-FieldMask':
+            'places.id,places.displayName,places.formattedAddress,places.location,places.addressComponents,places.types,places.businessStatus,places.movedPlaceId',
+        },
+        body: JSON.stringify({
+          textQuery: queryText,
+          regionCode: 'IN',
+          pageSize: 5,
+        }),
+        cache: 'no-store',
+        signal: AbortSignal.timeout(8000),
+      });
 
-    if (response.status === 429 || response.status === 408 || response.status >= 500) {
-      return all('RETRY_PENDING', `Google Text Search HTTP ${response.status}`);
+      if (response.status === 429 || response.status === 408 || response.status >= 500) {
+        lastTransientError = all('RETRY_PENDING', `Google Text Search HTTP ${response.status}`);
+        continue;
+      }
+      if (!response.ok) {
+        return all('FAILED', `Google Text Search HTTP ${response.status}`);
+      }
+      const data = (await response.json()) as { places?: Place[] };
+      candidates = Array.isArray(data.places) ? data.places : [];
+    } catch {
+      lastTransientError = all('RETRY_PENDING', 'Google Text Search timed out or returned invalid data');
+      continue;
     }
-    if (!response.ok) {
-      return all('FAILED', `Google Text Search HTTP ${response.status}`);
+
+    if (candidates.length === 0) continue;
+
+    const verifiedPlaces = candidates.filter(
+      (c) => validatePlaceForRef(c, primaryRef, encode, 'TEXT_SEARCH', job.lookupKey).status === 'VERIFIED'
+    );
+
+    if (verifiedPlaces.length > 1) {
+      return all('REVIEW_REQUIRED', 'Multiple plausible candidates returned; manual review required');
     }
-    const data = (await response.json()) as { places?: Place[] };
-    candidates = Array.isArray(data.places) ? data.places : [];
-  } catch {
-    return all('RETRY_PENDING', 'Google Text Search timed out or returned invalid data');
-  }
 
-  if (candidates.length === 0) {
-    return all('NOT_FOUND', 'No candidates returned by Places Text Search');
-  }
-
-  // Evaluate each candidate independently against primaryRef; require unique verified match
-  const verifiedPlaces = candidates.filter(
-    (c) => validatePlaceForRef(c, primaryRef, encode, 'TEXT_SEARCH', job.lookupKey).status === 'VERIFIED'
-  );
-
-  if (verifiedPlaces.length === 0) {
-    return all('REVIEW_REQUIRED', 'No text search candidate passed strict identity and address verification');
-  }
-  if (verifiedPlaces.length > 1) {
-    return all('REVIEW_REQUIRED', 'Multiple plausible candidates returned; manual review required');
-  }
-
-  const chosen = verifiedPlaces[0];
-  if (options.corroborate) {
-    const corr = await corroborateWithGeocoder(chosen, key, request);
-    if (!corr.ok) {
-      return all(
-        'REVIEW_REQUIRED',
-        `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
-      );
+    if (verifiedPlaces.length === 1) {
+      const chosen = verifiedPlaces[0];
+      if (options.corroborate) {
+        const corr = await corroborateWithGeocoder(chosen, key, request);
+        if (!corr.ok) {
+          return all(
+            'REVIEW_REQUIRED',
+            `Independent geocoder coordinates diverged by ${Math.round(corr.distanceMeters || 0)}m`
+          );
+        }
+      }
+      return job.refs.map((ref) => validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey));
     }
   }
 
-  return job.refs.map((ref) => validatePlaceForRef(chosen, ref, encode, 'TEXT_SEARCH', job.lookupKey));
+  if (lastTransientError) return lastTransientError;
+  return all('REVIEW_REQUIRED', 'No text search candidate passed strict identity and address verification');
 }

@@ -221,14 +221,10 @@ export function readXlsxSheet(
 
 export type CellPatchObject = {
   value: string;
-  allowOverwrite?: boolean;
-  isUrl?: boolean;
   isHeader?: boolean;
 };
 
 export type CellPatchValue = string | number | CellPatchObject;
-
-const VERIFIED_MAPS_URL_RE = /^https:\/\/www\.google\.com\/maps\/place\/\?q=place_id:[A-Za-z0-9_%-]{10,255}$/;
 
 function encodeXmlText(str: string): string {
   return str
@@ -252,11 +248,7 @@ export function patchSheetXml(
       if (!Number.isFinite(val)) {
         throw new Error(`Invalid numeric coordinate for ${a1}: ${val}`);
       }
-    } else if (typeof val === 'object') {
-      if (val.isUrl && !VERIFIED_MAPS_URL_RE.test(val.value)) {
-        throw new Error(`Invalid verified Google Maps URL for ${a1}: ${val.value}`);
-      }
-    } else if (!DIGIPIN_CODE_RE.test(val)) {
+    } else if (typeof val === 'string' && !DIGIPIN_CODE_RE.test(val)) {
       throw new Error(`Invalid output DIGIPIN: ${val}`);
     }
     const rowNum = Number(a1.match(/\d+/)?.[0]);
@@ -311,9 +303,8 @@ export function patchSheetXml(
 
       if (remaining.has(ref)) {
         const patchVal = remaining.get(ref)!;
-        const allowOverwrite = typeof patchVal === 'object' && Boolean(patchVal.allowOverwrite);
         const hasFormula = /<f\b/.test(cBody);
-        if (hasFormula || (!allowOverwrite && cBody.trim() && !/^\s*(?:<v\s*\/>|<v>\s*<\/v>)\s*$/.test(cBody))) {
+        if (hasFormula || (cBody.trim() && !/^\s*(?:<v\s*\/>|<v>\s*<\/v>)\s*$/.test(cBody))) {
           throw new Error(`Target is not a physically blank cell: ${ref}`);
         }
         chunks.push(makePatchedCell(ref, patchVal, cAttrs));
@@ -343,113 +334,6 @@ export function patchSheetXml(
   return new TextEncoder().encode(out);
 }
 
-function patchSheetHyperlinksAndRels(
-  sheetXmlStr: string,
-  relsBytes: Uint8Array | undefined,
-  urlPatches: Record<string, string>
-): { sheetXml: string; relsBytes: Uint8Array } {
-  const decoder = new TextDecoder('utf-8');
-  let relsXml = relsBytes
-    ? decoder.decode(relsBytes)
-    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
-
-  // Collect existing relationship IDs
-  const existingRelIds = new Set<string>();
-  const relTagRe = /<Relationship\b([^>]*?)\/?>/g;
-  let rm: RegExpExecArray | null;
-  while ((rm = relTagRe.exec(relsXml)) !== null) {
-    const id = getAttr(rm[1], 'Id');
-    if (id) existingRelIds.add(id);
-  }
-
-  // Count how many <hyperlink> tags use each rId
-  const ridUsageCount = new Map<string, number>();
-  const hlTagRe = /<hyperlink\b([^>]*?)\/?>/g;
-  let hm: RegExpExecArray | null;
-  while ((hm = hlTagRe.exec(sheetXmlStr)) !== null) {
-    const rid = getAttr(hm[1], 'r:id');
-    if (rid) ridUsageCount.set(rid, (ridUsageCount.get(rid) || 0) + 1);
-  }
-
-  let nextIdx = 1;
-  const allocRid = (): string => {
-    while (existingRelIds.has(`rIdDigipin${nextIdx}`)) nextIdx++;
-    const id = `rIdDigipin${nextIdx++}`;
-    existingRelIds.add(id);
-    return id;
-  };
-
-  let outSheet = sheetXmlStr;
-  const newRels: string[] = [];
-  const newHyperlinks: string[] = [];
-
-  for (const [a1, targetUrl] of Object.entries(urlPatches)) {
-    const encodedUrl = encodeXmlText(targetUrl);
-    const cellHlRe = new RegExp(`<hyperlink\\b([^>]*\\bref="${a1}"[^>]*?)\\/?>`);
-    const existingHl = outSheet.match(cellHlRe);
-
-    if (existingHl) {
-      const existingRid = getAttr(existingHl[1], 'r:id');
-      const isShared = existingRid ? (ridUsageCount.get(existingRid) || 0) > 1 : true;
-      if (existingRid && !isShared) {
-        // Update Target in relsXml in place
-        const relEntryRe = new RegExp(`(<Relationship\\b[^>]*\\bId="${existingRid}"[^>]*?\\bTarget=")([^"]*)("[^>]*?>)`);
-        if (relEntryRe.test(relsXml)) {
-          relsXml = relsXml.replace(relEntryRe, `$1${encodedUrl}$3`);
-        } else {
-          newRels.push(
-            `<Relationship Id="${existingRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${encodedUrl}" TargetMode="External"/>`
-          );
-        }
-      } else {
-        // Shared or missing rId: allocate a dedicated rId for this cell
-        const newRid = allocRid();
-        if (existingRid) ridUsageCount.set(existingRid, (ridUsageCount.get(existingRid) || 1) - 1);
-        newRels.push(
-          `<Relationship Id="${newRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${encodedUrl}" TargetMode="External"/>`
-        );
-        const updatedAttrs = existingHl[1].includes('r:id=')
-          ? existingHl[1].replace(/\br:id="[^"]*"/, `r:id="${newRid}"`)
-          : `${existingHl[1]} r:id="${newRid}"`;
-        outSheet = outSheet.replace(cellHlRe, `<hyperlink${updatedAttrs}/>`);
-      }
-    } else {
-      const newRid = allocRid();
-      newRels.push(
-        `<Relationship Id="${newRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${encodedUrl}" TargetMode="External"/>`
-      );
-      newHyperlinks.push(`<hyperlink ref="${a1}" r:id="${newRid}"/>`);
-    }
-  }
-
-  if (newRels.length > 0) {
-    relsXml = relsXml.replace('</Relationships>', `${newRels.join('')}</Relationships>`);
-  }
-
-  if (newHyperlinks.length > 0) {
-    if (!outSheet.includes('xmlns:r=')) {
-      outSheet = outSheet.replace(
-        '<worksheet',
-        '<worksheet xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
-      );
-    }
-    if (outSheet.includes('</hyperlinks>')) {
-      outSheet = outSheet.replace('</hyperlinks>', `${newHyperlinks.join('')}</hyperlinks>`);
-    } else if (outSheet.includes('</mergeCells>')) {
-      outSheet = outSheet.replace('</mergeCells>', `</mergeCells><hyperlinks>${newHyperlinks.join('')}</hyperlinks>`);
-    } else if (outSheet.includes('</sheetData>')) {
-      outSheet = outSheet.replace('</sheetData>', `</sheetData><hyperlinks>${newHyperlinks.join('')}</hyperlinks>`);
-    } else {
-      outSheet = outSheet.replace('</worksheet>', `<hyperlinks>${newHyperlinks.join('')}</hyperlinks></worksheet>`);
-    }
-  }
-
-  return {
-    sheetXml: outSheet,
-    relsBytes: new TextEncoder().encode(relsXml),
-  };
-}
-
 export function buildPatchedWorkbook(
   archive: XlsxArchive,
   patchesByPart: Record<string, Record<string, CellPatchValue>>
@@ -460,39 +344,16 @@ export function buildPatchedWorkbook(
     if (!patches || Object.keys(patches).length === 0) continue;
     const origBytes = archive.files[part];
     if (!origBytes) throw new Error(`Worksheet part not found: ${part}`);
-
-    let patchedSheetBytes = patchSheetXml(origBytes, patches);
-
-    const urlPatches: Record<string, string> = {};
-    for (const [a1, val] of Object.entries(patches)) {
-      if (typeof val === 'object' && val.isUrl) {
-        urlPatches[a1] = val.value;
-      }
-    }
-
-    if (Object.keys(urlPatches).length > 0) {
-      const dir = part.slice(0, part.lastIndexOf('/'));
-      const base = part.slice(part.lastIndexOf('/') + 1);
-      const relPart = `${dir}/_rels/${base}.rels`;
-      const { sheetXml, relsBytes } = patchSheetHyperlinksAndRels(
-        new TextDecoder('utf-8').decode(patchedSheetBytes),
-        nextFiles[relPart],
-        urlPatches
-      );
-      patchedSheetBytes = new TextEncoder().encode(sheetXml);
-      nextFiles[relPart] = relsBytes;
-    }
-
-    nextFiles[part] = patchedSheetBytes;
+    nextFiles[part] = patchSheetXml(origBytes, patches);
   }
 
   const outBytes = zipSync(nextFiles, { level: 6 });
 
-  // Verify every written cell AND every native hyperlink target by re-parsing the output archive
+  // Verify every written cell by re-parsing the output archive
   const verifyArchive = parseXlsxArchive(outBytes);
   for (const [part, patches] of Object.entries(patchesByPart)) {
     if (!patches || Object.keys(patches).length === 0) continue;
-    const { values, hyperlinks } = readXlsxSheet(verifyArchive, part);
+    const { values } = readXlsxSheet(verifyArchive, part);
     for (const [a1, expectedVal] of Object.entries(patches)) {
       const r = Number(a1.match(/\d+/)![0]) - 1;
       const c = columnIndexFromA1(a1);
@@ -505,13 +366,6 @@ export function buildPatchedWorkbook(
         const expectedStr = typeof expectedVal === 'object' ? expectedVal.value : expectedVal;
         if (actual !== expectedStr) {
           throw new Error(`Write verification failed at ${part}!${a1}: expected ${expectedStr}, got ${actual}`);
-        }
-        if (typeof expectedVal === 'object' && expectedVal.isUrl) {
-          if (hyperlinks[a1] !== expectedStr) {
-            throw new Error(
-              `Native hyperlink verification failed at ${part}!${a1}: expected ${expectedStr}, got ${hyperlinks[a1] || '(missing)'}`
-            );
-          }
         }
       }
     }

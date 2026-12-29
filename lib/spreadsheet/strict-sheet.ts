@@ -4,7 +4,6 @@
  */
 
 import type {
-  LinkVerificationStatus,
   PlaceJob,
   Reference,
   Result,
@@ -74,14 +73,9 @@ export interface SheetEntry {
   existingDigipin?: string;
   originalLink: string;
   urlQueryText?: string;
-  verifiedMapsUrl?: string;
-  linkStatus?: LinkVerificationStatus;
-  linkReason?: string;
-  linkHasFormula?: boolean;
   needsLat: boolean;
   needsLon: boolean;
   needsDigipin: boolean;
-  needsLink: boolean;
   status: CellStatus;
   reason: string;
   evidence?: VerificationEvidence;
@@ -514,11 +508,9 @@ export function scanDistrictSheet(
         ...(hasPin ? { existingDigipin: existing } : {}),
         originalLink,
         ...(urlQueryText ? { urlQueryText } : {}),
-        linkHasFormula,
         needsLat,
         needsLon,
         needsDigipin,
-        needsLink: !originalLink && !linkHasFormula,
         status,
         reason,
         attempts: 0,
@@ -725,11 +717,9 @@ export function scanWithManualMapping(
       ...(hasPin ? { existingDigipin: existing } : {}),
       originalLink,
       ...(urlQueryText ? { urlQueryText } : {}),
-      linkHasFormula,
       needsLat,
       needsLon,
       needsDigipin,
-      needsLink: linkCol >= 0 && !originalLink && !linkHasFormula,
       status,
       reason,
       attempts: 0,
@@ -773,8 +763,13 @@ export function buildPlaceJobs(
 ): PlaceJob[] {
   const allowed = new Set(statuses);
   const byKey = new Map<string, PlaceJob>();
+  // Prioritize main VENUE records before nearby facility records
+  const ordered = [
+    ...entries.filter((e) => e.category === 'VENUE'),
+    ...entries.filter((e) => e.category !== 'VENUE'),
+  ];
 
-  for (const e of entries) {
+  for (const e of ordered) {
     if (!allowed.has(e.status)) continue;
     const key = e.placeId || e.lookupKey;
     if (!key) continue;
@@ -996,41 +991,6 @@ export function generateIntegrityAuditCsv(report: IntegrityAuditReport): string 
         csvEscape(c.passed ? 'PASS' : 'FAIL'),
         csvEscape(c.details),
         csvEscape(report.timestamp),
-      ].join(',')
-    ),
-  ];
-  return rows.join('\r\n');
-}
-
-export function generateLinkAuditCsv(entries: SheetEntry[]): string {
-  const header = [
-    'Worksheet',
-    'Row',
-    'Category',
-    'Place Name and Address',
-    'Original Maps Link',
-    'Original Place ID',
-    'Verified Replacement Link',
-    'Verified Place ID',
-    'Target Cell Address',
-    'Correction Reason',
-    'Verification Status',
-  ];
-  const rows = [
-    header.join(','),
-    ...entries.map((e) =>
-      [
-        csvEscape(e.sheet),
-        csvEscape(e.row),
-        csvEscape(e.category),
-        csvEscape(e.expectedText),
-        csvEscape(e.originalLink),
-        csvEscape(e.placeId),
-        csvEscape(e.verifiedMapsUrl || ''),
-        csvEscape(e.verifiedPlaceId || ''),
-        csvEscape(e.linkA1),
-        csvEscape(e.linkReason || e.reason),
-        csvEscape(e.linkStatus || (e.originalLink ? 'LINK_UNVERIFIED' : 'LINK_UNVERIFIED')),
       ].join(',')
     ),
   ];
