@@ -89,8 +89,8 @@ function digipinResume(){
       e.status=a.r[3];pending.push(e);
     }
     const jobs=DigiSheet.jobs(pending);
-    for(let j=0;j<jobs.length&&Date.now()<deadline;j+=10){
-      const batch=jobs.slice(j,j+10),results=digipinRequest_(cfg,batch);
+    for(let j=0;j<jobs.length&&Date.now()<deadline;j+=50){
+      const batch=jobs.slice(j,j+50),results=digipinRequest_(cfg,batch);
       if(!results){for(const job of batch)for(const ref of job.refs){const a=rows.get(ref.id.split('!').pop()),n=Number(a.r[6])+1;update(a,n>=3?'FAILED':'RETRY_PENDING','Incomplete response or transient network error','',n);}continue;}
       // Refresh the source immediately before any writes; never write from stale row order.
       const fresh=digipinPlan_(sheet);if(fresh.entries.length!==cfg.run.targetCount)throw Error('Source changed during API request; refusing batch');

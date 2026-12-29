@@ -4,6 +4,10 @@
  */
 
 import type { PlaceJob, Reference, Result, VerificationEvidence } from '@/lib/geocoding/strict-place';
+import {
+  validateWorksheetSchema,
+  type SchemaValidationResult,
+} from './schema-validator';
 
 export type CellStatus =
   | 'PENDING'
@@ -72,9 +76,56 @@ export interface SheetEntry {
 export interface SheetScanPlan {
   sheet: string;
   layout: SheetLayout;
+  schemaValidation?: SchemaValidationResult;
+  manifest?: ManifestEntry[];
   entries: SheetEntry[];
   orphanRows: number[];
   blankRows: number[];
+}
+
+export interface ManifestEntry {
+  workbookId: string;
+  worksheetId: string;
+  row: number;
+  category: string;
+  nameCell: string;
+  addressCell: string;
+  mapsUrlCell: string;
+  placeId: string;
+  latCell: string;
+  lonCell: string;
+  digipinCell: string;
+  originalLat: string;
+  originalLon: string;
+  originalDigipin: string;
+  mappingStatus: 'MAPPED_SAFELY' | 'HEADER_MISMATCH' | 'UNSUPPORTED_MAPPING';
+}
+
+export type QualityAuditStatus =
+  | 'VERIFIED'
+  | 'ALREADY_FILLED'
+  | 'DUPLICATE_REUSED'
+  | 'MISSING_INPUT'
+  | 'INVALID_PLACE_ID'
+  | 'LOCATION_MISMATCH'
+  | 'AMBIGUOUS_LOCATION'
+  | 'EXISTING_VALUE_CONFLICT'
+  | 'HEADER_MISMATCH'
+  | 'UNSUPPORTED_MAPPING'
+  | 'API_ERROR';
+
+export interface IntegrityCheckItem {
+  check: string;
+  passed: boolean;
+  details: string;
+}
+
+export interface IntegrityAuditReport {
+  passed: boolean;
+  timestamp: string;
+  totalManifestEntries: number;
+  totalAccountedEntries: number;
+  checks: IntegrityCheckItem[];
 }
 
 export interface SheetSummary {
@@ -253,12 +304,33 @@ export function scanDistrictSheet(
   sheet: string,
   values: string[][],
   formulas: string[][] = [],
-  options: { allowTextSearchFallback?: boolean } = {}
+  options: { allowTextSearchFallback?: boolean; allowPartialSchema?: boolean; workbookId?: string } = {}
 ): SheetScanPlan {
-  const layout = detectDistrictLayout(values);
+  const schemaValidation = validateWorksheetSchema(sheet, values);
+  let layout: SheetLayout;
+  if (options.allowPartialSchema && schemaValidation.mappedGroups.length > 0) {
+    layout = {
+      headerRow: schemaValidation.headerRow,
+      dataStart: schemaValidation.dataStart,
+      groups: schemaValidation.mappedGroups.map((mg) => ({
+        category: mg.category,
+        name: mg.name,
+        address: mg.address,
+        link: mg.link,
+        pin: mg.pin,
+        latCol: mg.latCol,
+        lonCol: mg.lonCol,
+        target: mg.target,
+      })),
+    };
+  } else {
+    layout = detectDistrictLayout(values);
+  }
   const entries: SheetEntry[] = [];
+  const manifest: ManifestEntry[] = [];
   const orphanRows: number[] = [];
   const blankRows: number[] = [];
+  const workbookId = options.workbookId || 'workbook';
 
   for (let r = layout.dataStart; r < values.length; r++) {
     const row = values[r] || [];
@@ -405,10 +477,28 @@ export function scanDistrictSheet(
         attempts: 0,
         fingerprint,
       });
+
+      manifest.push({
+        workbookId,
+        worksheetId: sheet,
+        row: r + 1,
+        category: g.category,
+        nameCell: colIndexToLetter(g.name) + (r + 1),
+        addressCell: g.address !== undefined ? colIndexToLetter(g.address) + (r + 1) : '',
+        mapsUrlCell: colIndexToLetter(g.link) + (r + 1),
+        placeId: pid,
+        latCell: latA1,
+        lonCell: lonA1,
+        digipinCell: a1,
+        originalLat: latStr,
+        originalLon: lonStr,
+        originalDigipin: existing,
+        mappingStatus: 'MAPPED_SAFELY',
+      });
     }
   }
 
-  return { sheet, layout, entries, orphanRows, blankRows };
+  return { sheet, layout, schemaValidation, manifest, entries, orphanRows, blankRows };
 }
 
 export function buildPlaceJobs(
@@ -538,9 +628,110 @@ export function summarizeEntries(entries: SheetEntry[]): SheetSummary {
 }
 
 function csvEscape(v: string | number | undefined): string {
-  const s = String(v ?? '');
+  let s = String(v ?? '');
+  // Prevent spreadsheet formula injection on exported CSV text fields
+  if (/^[=+\-@\t\r]/.test(s)) {
+    s = `'${s}`;
+  }
   if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
   return s;
+}
+
+export function toQualityAuditStatus(e: SheetEntry, seenPlaceIds: Set<string>): QualityAuditStatus {
+  if (e.status === 'VERIFIED' || e.status === 'APPLIED') {
+    if (e.placeId && seenPlaceIds.has(e.placeId)) return 'DUPLICATE_REUSED';
+    if (e.placeId) seenPlaceIds.add(e.placeId);
+    return 'VERIFIED';
+  }
+  if (e.status === 'EXISTING_UNVALIDATED' || e.status === 'EXISTING_FORMULA') return 'ALREADY_FILLED';
+  if (e.status === 'EXISTING_INVALID') return 'EXISTING_VALUE_CONFLICT';
+  if (e.status === 'MISSING_LOCATION') return 'MISSING_INPUT';
+  if (e.status === 'NOT_FOUND') return 'INVALID_PLACE_ID';
+  if (e.status === 'FAILED' || e.status === 'RETRY_PENDING') return 'API_ERROR';
+  if (e.status === 'REVIEW_REQUIRED') {
+    if (/pincode|address|name|country|coordinate|different digipin/i.test(e.reason)) {
+      return 'LOCATION_MISMATCH';
+    }
+    return 'AMBIGUOUS_LOCATION';
+  }
+  return 'API_ERROR';
+}
+
+export function runIntegrityAudit(
+  manifest: ManifestEntry[],
+  entries: SheetEntry[]
+): IntegrityAuditReport {
+  const byId = new Map(entries.map((e) => [`${e.sheet}!${e.a1}`, e]));
+  const allAccounted = manifest.every((m) => byId.has(`${m.worksheetId}!${m.digipinCell}`));
+  const noOverwrittenProtected = entries.every(
+    (e) =>
+      !['EXISTING_FORMULA', 'EXISTING_UNVALIDATED', 'EXISTING_INVALID'].includes(e.status) ||
+      (e.verifiedLat === undefined && e.verifiedLon === undefined && !e.digipin)
+  );
+  const allVerifiedHaveCoordsAndPin = entries.every(
+    (e) =>
+      !['VERIFIED', 'APPLIED'].includes(e.status) ||
+      (typeof e.verifiedLat === 'number' &&
+        typeof e.verifiedLon === 'number' &&
+        Boolean(e.digipin) &&
+        isValidDigipinCode(e.digipin!))
+  );
+  const noUnmappedWritten = entries.every(
+    (e) => ['VERIFIED', 'APPLIED'].includes(e.status) || !e.digipin
+  );
+
+  const checks: IntegrityCheckItem[] = [
+    {
+      check: '100% Manifest Coverage',
+      passed: allAccounted && manifest.length === entries.length,
+      details: `${entries.length} of ${manifest.length} manifest entries accounted`,
+    },
+    {
+      check: 'Existing & Formula Cell Protection',
+      passed: noOverwrittenProtected,
+      details: noOverwrittenProtected
+        ? 'Zero existing values or formulas modified'
+        : 'Protected cell modification detected',
+    },
+    {
+      check: 'Verified Lat/Lon/DIGIPIN Consistency',
+      passed: allVerifiedHaveCoordsAndPin,
+      details: allVerifiedHaveCoordsAndPin
+        ? 'All verified entries have valid numeric coordinates and official DIGIPIN'
+        : 'Verified entry missing valid coordinates or DIGIPIN',
+    },
+    {
+      check: 'No Unverified Writes',
+      passed: noUnmappedWritten,
+      details: noUnmappedWritten
+        ? 'Zero unverified or ambiguous cells populated'
+        : 'Unverified entry has output DIGIPIN',
+    },
+  ];
+
+  return {
+    passed: checks.every((c) => c.passed),
+    timestamp: new Date().toISOString(),
+    totalManifestEntries: manifest.length,
+    totalAccountedEntries: entries.length,
+    checks,
+  };
+}
+
+export function generateIntegrityAuditCsv(report: IntegrityAuditReport): string {
+  const header = ['Check', 'Passed', 'Details', 'Timestamp'];
+  const rows = [
+    header.join(','),
+    ...report.checks.map((c) =>
+      [
+        csvEscape(c.check),
+        csvEscape(c.passed ? 'PASS' : 'FAIL'),
+        csvEscape(c.details),
+        csvEscape(report.timestamp),
+      ].join(',')
+    ),
+  ];
+  return rows.join('\r\n');
 }
 
 export function generateAuditCsv(entries: SheetEntry[]): string {

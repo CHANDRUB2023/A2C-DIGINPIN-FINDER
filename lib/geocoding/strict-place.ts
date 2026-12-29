@@ -75,8 +75,8 @@ type Place = {
 };
 
 export const PLACE_ID = /^[A-Za-z0-9_-]{10,255}$/;
-export const MAX_JOBS = 10;
-export const MAX_REFS = 2000;
+export const MAX_JOBS = 50;
+export const MAX_REFS = 5000;
 
 const BROAD_TYPES = new Set([
   'geocode',

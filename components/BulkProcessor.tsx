@@ -31,19 +31,28 @@ import {
   summarizeEntries,
   generateAuditCsv,
   isValidDigipinCode,
+  runIntegrityAudit,
+  generateIntegrityAuditCsv,
+  type ManifestEntry,
   type SheetEntry,
   type SheetSummary,
 } from '@/lib/spreadsheet/strict-sheet';
+import {
+  validateWorksheetSchema,
+  generateSchemaReportCsv,
+  type SchemaValidationResult,
+} from '@/lib/spreadsheet/schema-validator';
 
-const MAX_UNIQUE_PLACE_IDS_PER_RUN = 100;
-const PILOT_UNIQUE_PLACE_IDS = 10;
-const INTERNAL_BATCH_SIZE = 10;
+const MAX_UNIQUE_PLACE_IDS_PER_RUN = 50;
+const PILOT_UNIQUE_PLACE_IDS = 50;
+const INTERNAL_BATCH_SIZE = 50;
 const MAX_RETRY_ATTEMPTS = 3;
 
 interface SheetCandidateInfo {
   name: string;
   part: string;
   isDistrict: boolean;
+  schema?: SchemaValidationResult;
   error?: string;
 }
 
@@ -80,6 +89,9 @@ export default function BulkProcessor() {
   const [sheetInfos, setSheetInfos] = useState<SheetCandidateInfo[]>([]);
   const [selectedSheets, setSelectedSheets] = useState<string[]>([]);
   const [entries, setEntries] = useState<SheetEntry[]>([]);
+  const [manifest, setManifest] = useState<ManifestEntry[]>([]);
+  const [schemaResults, setSchemaResults] = useState<SchemaValidationResult[]>([]);
+  const [apiRequestCount, setApiRequestCount] = useState(0);
   const [dryRunComplete, setDryRunComplete] = useState(false);
   const [orphanInfo, setOrphanInfo] = useState<Record<string, number[]>>({});
 
@@ -200,14 +212,24 @@ export default function BulkProcessor() {
         const infos: SheetCandidateInfo[] = parsedArchive.sheets.map((s) => {
           try {
             const { values, formulas } = readXlsxSheet(parsedArchive, s.part);
-            scanDistrictSheet(s.name, values, formulas);
-            return { name: s.name, part: s.part, isDistrict: true };
+            const schema = validateWorksheetSchema(s.name, values);
+            if (schema.compatibility === 'UNSUPPORTED FORMAT' || schema.mappedGroups.length === 0) {
+              return {
+                name: s.name,
+                part: s.part,
+                isDistrict: false,
+                schema,
+                error: 'UNSUPPORTED FORMAT: no reliable A2C location groups detected',
+              };
+            }
+            scanDistrictSheet(s.name, values, formulas, { allowPartialSchema: true, workbookId: hash });
+            return { name: s.name, part: s.part, isDistrict: true, schema };
           } catch (err) {
             return {
               name: s.name,
               part: s.part,
               isDistrict: false,
-              error: err instanceof Error ? err.message : 'Not a 29-group district sheet',
+              error: err instanceof Error ? err.message : 'Not a compatible district sheet',
             };
           }
         });
@@ -325,16 +347,23 @@ export default function BulkProcessor() {
     }
 
     const allEntries: SheetEntry[] = [];
+    const allManifest: ManifestEntry[] = [];
+    const allSchemas: SchemaValidationResult[] = [];
     const orphans: Record<string, number[]> = {};
 
     try {
       for (const sheetName of selectedSheets) {
         const info = sheetInfos.find((s) => s.name === sheetName);
         if (!info || !info.isDistrict) {
-          throw new Error(`Sheet "${sheetName}" does not match the strict 29-group district layout.`);
+          throw new Error(`Sheet "${sheetName}" does not match the strict A2C district layout.`);
         }
         const { values, formulas } = readXlsxSheet(archive, info.part);
-        const plan = scanDistrictSheet(sheetName, values, formulas);
+        const plan = scanDistrictSheet(sheetName, values, formulas, {
+          allowPartialSchema: true,
+          workbookId: workbookHash,
+        });
+        if (plan.schemaValidation) allSchemas.push(plan.schemaValidation);
+        if (plan.manifest) allManifest.push(...plan.manifest);
         if (plan.orphanRows.length > 0) {
           orphans[sheetName] = plan.orphanRows;
         }
@@ -348,6 +377,8 @@ export default function BulkProcessor() {
         }
       }
       setEntries(allEntries);
+      setManifest(allManifest);
+      setSchemaResults(allSchemas);
       setOrphanInfo(orphans);
       setDryRunComplete(true);
       setRunMessage(
@@ -418,6 +449,7 @@ export default function BulkProcessor() {
 
         for (let attempt = 0; attempt < MAX_RETRY_ATTEMPTS; attempt++) {
           try {
+            setApiRequestCount((c) => c + 1);
             const res = await fetch('/api/spreadsheet/web-resolve', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
@@ -448,7 +480,8 @@ export default function BulkProcessor() {
           }
 
           if (attempt < MAX_RETRY_ATTEMPTS - 1) {
-            await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt)));
+            const jitterMs = Math.floor(Math.random() * 400);
+            await new Promise((r) => setTimeout(r, 1000 * Math.pow(2, attempt) + jitterMs));
           }
         }
 
@@ -534,6 +567,16 @@ export default function BulkProcessor() {
     setErrorBanner(null);
 
     try {
+      const integrity = runIntegrityAudit(manifest, entries);
+      if (!integrity.passed) {
+        const failedMsg = integrity.checks
+          .filter((c) => !c.passed)
+          .map((c) => `${c.check}: ${c.details}`)
+          .join('; ');
+        setErrorBanner(`Integrity audit blocked export: ${failedMsg}`);
+        return;
+      }
+
       const patchesByPart: Record<string, Record<string, CellPatchValue>> = {};
       const nextEntries = entries.map((e) => ({ ...e }));
 
@@ -602,6 +645,33 @@ export default function BulkProcessor() {
     const baseName = (fileName || 'Districts').replace(/\.xlsx$/i, '');
     a.href = url;
     a.download = `${baseName}_Audit_${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadSchemaReport = () => {
+    if (schemaResults.length === 0) return;
+    const csv = generateSchemaReportCsv(schemaResults);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const baseName = (fileName || 'Districts').replace(/\.xlsx$/i, '');
+    a.href = url;
+    a.download = `${baseName}_Schema_Validation_${Date.now()}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadIntegrityReport = () => {
+    if (entries.length === 0) return;
+    const report = runIntegrityAudit(manifest, entries);
+    const csv = generateIntegrityAuditCsv(report);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const baseName = (fileName || 'Districts').replace(/\.xlsx$/i, '');
+    a.href = url;
+    a.download = `${baseName}_Integrity_Audit_${Date.now()}.csv`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -803,10 +873,32 @@ export default function BulkProcessor() {
                   <span className="text-base font-extrabold text-sky-900">{pendingCount.toLocaleString()}</span>
                 </div>
                 <div className="p-2.5 bg-emerald-50 border border-emerald-200 rounded-xl text-center">
-                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">Unaccounted</span>
+                  <span className="text-[10px] uppercase font-bold text-emerald-700 block">
+                    Unaccounted (API Reqs: {apiRequestCount})
+                  </span>
                   <span className="text-base font-extrabold text-emerald-900">{summary.unaccounted}</span>
                 </div>
               </div>
+
+              {schemaResults.length > 0 && (
+                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-slate-800">
+                      Schema Compatibility:{' '}
+                      {schemaResults.map((s) => `${s.worksheet}: ${s.compatibility}`).join(' | ')}
+                    </span>
+                    <span className="text-slate-600">
+                      Planned 50-ID Batches: {Math.ceil(summary.uniquePendingPlaceIds / 50)}
+                    </span>
+                  </div>
+                  {schemaResults.some((s) => s.mismatches.length > 0) && (
+                    <div className="text-amber-800 bg-amber-50 border border-amber-200 rounded-lg p-2">
+                      Header differences detected ({schemaResults.reduce((n, s) => n + s.mismatches.length, 0)}).
+                      Safely mapped groups will proceed; ambiguous columns are skipped. Download Schema Report for details.
+                    </div>
+                  )}
+                </div>
+              )}
 
               {Object.keys(orphanInfo).length > 0 && (
                 <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-xl text-[11px] text-amber-900">
@@ -868,8 +960,7 @@ export default function BulkProcessor() {
                       />
                       <span>
                         I approve paid Google Places API (New) Place Details requests for up to{' '}
-                        <strong>{PILOT_UNIQUE_PLACE_IDS}</strong> (pilot) or{' '}
-                        <strong>{MAX_UNIQUE_PLACE_IDS_PER_RUN}</strong> (batch) unique Place IDs.
+                        <strong>{MAX_UNIQUE_PLACE_IDS_PER_RUN}</strong> unique Place IDs per batch.
                       </span>
                     </label>
 
@@ -886,7 +977,7 @@ export default function BulkProcessor() {
                         className="flex-1 min-w-[140px] bg-indigo-600 hover:bg-indigo-700 disabled:bg-slate-300 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <Play className="w-3.5 h-3.5" />
-                        <span>Start 10-Location Pilot</span>
+                        <span>Start 50-Location Pilot</span>
                       </button>
 
                       <button
@@ -903,7 +994,7 @@ export default function BulkProcessor() {
                         className="flex-1 min-w-[160px] bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <CheckCircle2 className="w-3.5 h-3.5" />
-                        <span>{isPaused ? 'Resume Batch (100 max)' : 'Start Approved Batch (100 max)'}</span>
+                        <span>{isPaused ? 'Resume Batch (50 max)' : 'Start Approved Batch (50 max)'}</span>
                       </button>
 
                       {isRunning && (
@@ -966,6 +1057,24 @@ export default function BulkProcessor() {
                 >
                   <Download className="w-4 h-4" />
                   <span>Download Audit Report ({summary.total.toLocaleString()} rows)</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadSchemaReport}
+                  disabled={isRunning || schemaResults.length === 0}
+                  className="bg-indigo-700 hover:bg-indigo-800 disabled:bg-slate-200 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Schema Validation Report</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleDownloadIntegrityReport}
+                  disabled={isRunning || entries.length === 0}
+                  className="bg-teal-700 hover:bg-teal-800 disabled:bg-slate-200 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>Download Integrity Audit Report</span>
                 </button>
               </div>
             </div>
