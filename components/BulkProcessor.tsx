@@ -32,8 +32,19 @@ export default function BulkProcessor() {
         return;
       }
 
-      // Map rows to BulkQueryItem
-      const items = jsonRows.slice(0, 50).map((r, idx) => {
+      // The generic uploader is for one flat table only. Never silently truncate a district workbook.
+      const rawHeaders = XLSX.utils.sheet_to_json<unknown[]>(worksheet, { header: 1, range: 0, blankrows: false })[0] || [];
+      if (workbook.SheetNames.length !== 1 || rawHeaders.some(v => String(v).trim().toUpperCase() === 'NAME OF THE VENUE')) {
+        alert('District or multi-sheet workbooks require the strict DIGIPIN spreadsheet automation module. No rows were processed.');
+        return;
+      }
+      if (jsonRows.length > 50) {
+        alert('This flat-file uploader supports at most 50 rows per request. Use the strict spreadsheet automation module for a full district workbook. No rows were processed.');
+        return;
+      }
+
+      // Map every row (not a truncated slice) to BulkQueryItem
+      const items = jsonRows.map((r, idx) => {
         const row = r as Record<string, string | number | undefined>;
         const getStr = (...keys: string[]) => {
           for (const k of keys) {

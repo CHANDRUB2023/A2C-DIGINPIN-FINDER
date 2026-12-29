@@ -86,7 +86,8 @@ export function generateDigipin(lat: number, lon: number): DigipinResult | Digip
     const lonStep = (maxLon - minLon) / 4;
 
     // Calculate row index from top (maxLat) to bottom (minLat)
-    let row = Math.floor((maxLat - lat) / latStep);
+    // A coordinate on an internal horizontal boundary belongs to the north grid.
+    let row = Math.ceil((maxLat - lat) / latStep) - 1;
     if (row >= 4) row = 3;
     if (row < 0) row = 0;
 

@@ -124,3 +124,7 @@ india-location-intelligence/
 
 - **DIGIPIN Specification**: Department of Posts, Ministry of Communications, Government of India & IIT Hyderabad.
 - **Geographic Map Data**: OpenStreetMap contributors & Leaflet.
+
+## Strict district spreadsheet automation
+
+For the 29-group venue-to-fire-station XLSX and Google Sheets workflow, see [Spreadsheet automation](scripts/sheets/README.md). The original site design is unchanged. Use the strict endpoint and dry-run/audit workflow; the generic upload is limited to one flat table of up to 50 rows.

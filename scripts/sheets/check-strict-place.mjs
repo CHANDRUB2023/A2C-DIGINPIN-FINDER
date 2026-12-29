@@ -1,0 +1,15 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {parseJobs,resolvePlace} from '../../lib/geocoding/strict-place.ts';
+import {generateDigipin} from '../../lib/digipin/digipin.ts';
+
+const id='ChIJ_TEST_1234';
+const job={placeId:id,refs:[{id:'P4',expectedText:'Test Venue, Example Street, Tamil Nadu 623501',pincode:'623501'},{id:'P5',expectedText:'Wrong Place',pincode:'623502'}]};
+const place={id,displayName:{text:'Test Venue'},location:{latitude:11.036957,longitude:76.879269},types:['event_venue'],addressComponents:[{types:['country'],shortText:'IN'},{types:['postal_code'],longText:'623501'}]};
+const mock=(data,status=200)=>async()=>new Response(JSON.stringify(data),{status});
+test('one exact Google request, per-reference validation, existing 4-4-2 format',async()=>{let count=0;const results=await resolvePlace(job,'test-only',generateDigipin,async(url,init)=>{count++;assert.equal(url,`https://places.googleapis.com/v1/places/${id}`);assert.equal(init.method,'GET');return mock(place)();});assert.equal(count,1);assert.equal(results[0].status,'VERIFIED');assert.equal(results[0].digipin,'MC8T-J94K-LT');assert.equal(results[1].status,'REVIEW_REQUIRED');assert.equal(results[1].digipin,undefined);});
+test('invalid or duplicate jobs and cell IDs rejected',()=>{assert.throws(()=>parseJobs({jobs:[job,job]}));assert.throws(()=>parseJobs({jobs:[{...job,refs:[job.refs[0],job.refs[0]]}]}));assert.throws(()=>parseJobs({jobs:[{...job,placeId:'bad'}]}));assert.equal(parseJobs({jobs:[job]}).length,1);});
+test('closed, moved, broad, wrong country, wrong ID, no coordinates, invalid pin all fail closed',async()=>{for(const changed of [{businessStatus:'CLOSED_PERMANENTLY'},{movedPlaceId:'newid'},{types:['country','political']},{addressComponents:[]},{id:'different'},{location:{}},{addressComponents:[{types:['country'],shortText:'IN'},{types:['postal_code'],longText:'623502'}]}]){const r=await resolvePlace(job,'test-only',generateDigipin,mock({...place,...changed}));assert.ok(r.every(x=>x.status==='REVIEW_REQUIRED'&&!x.digipin));}});
+test('429 and 503 retry; 404 does not guess; 403 fails',async()=>{for(const [http,status] of [[429,'RETRY_PENDING'],[503,'RETRY_PENDING'],[404,'NOT_FOUND'],[403,'FAILED']]){const r=await resolvePlace(job,'test-only',generateDigipin,mock({},http));assert.ok(r.every(x=>x.status===status&&!x.digipin));}});
+test('existing coordinates must agree at the actual DIGIPIN cell level',async()=>{const result=await resolvePlace({...job,refs:[{...job.refs[0],lat:11.01,lon:76.85}]},'test-only',generateDigipin,mock(place));assert.equal(result[0].status,'REVIEW_REQUIRED');assert.equal(result[0].digipin,undefined);});
+test('official engine vectors and exact grid line chooses north/east',()=>{assert.equal(generateDigipin(11.036957,76.879269).rawCode,'MC8TJ94KLT');assert.equal(generateDigipin(11.0168,76.9558).rawCode,'MC8T25TT5K');assert.equal(generateDigipin(29.5,72.5).rawCode[0],'C');assert.equal(generateDigipin(38.5,99.5).rawCode[0],'8');});
